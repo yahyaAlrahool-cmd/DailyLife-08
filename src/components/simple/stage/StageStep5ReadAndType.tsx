@@ -1,0 +1,1413 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  BookOpen,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  HelpCircle,
+  Pause,
+  Play,
+  RotateCcw,
+  SlidersHorizontal,
+  Volume2,
+  X,
+} from "lucide-react";
+import { toast } from "sonner";
+import type {
+  MyWordRecord,
+  OxfordWord,
+  StageStepResume,
+  StoryPage,
+  StoryPart,
+  Word350Entry,
+} from "@/lib/simple/schemas";
+import { audioManager } from "@/lib/simple/audio/audio-manager";
+import { useSubtitlePlayer } from "@/lib/simple/subtitle-player";
+import { resolveDisplayArabic } from "@/lib/simple/arabic";
+import { resolveMediaUrl } from "@/lib/simple/data";
+import { tokenizeSentenceWords } from "@/lib/simple/suggested-words";
+import { computeTypingMetrics } from "@/lib/simple/typing-matcher";
+import {
+  buildWordQuizQuestion,
+  createMyWordRecord,
+  rateMyWordWithFsrs,
+} from "@/lib/simple/word-bank";
+import { formatMmSs } from "@/lib/simple/session-timer";
+import { useRegisterSessionFooter } from "@/components/simple/SessionWorkspaceContext";
+import { StageColumns } from "@/components/simple/stage/StageColumns";
+import { FitText, type FitParagraph } from "@/components/simple/stage/FitText";
+import { ArabicText } from "@/components/simple/stage/ArabicText";
+import {
+  InlineTextTypist,
+  LiveTypistAccuracyPill,
+  createTypistMetricsBus,
+  type TypistMetricsSnapshot,
+} from "@/components/simple/stage/InlineTextTypist";
+
+type Step5Mode = "reading_pages" | "typing_phrases" | "read_along" | "summary";
+
+function mapResumeModeToInternal(m?: StageStepResume["step5Mode"]): Step5Mode {
+  if (m === "type") return "typing_phrases";
+  if (m === "readAlong") return "read_along";
+  return "reading_pages";
+}
+
+function mapInternalModeToResume(m: Step5Mode): StageStepResume["step5Mode"] {
+  if (m === "typing_phrases") return "type";
+  if (m === "read_along" || m === "summary") return "readAlong";
+  return "read";
+}
+
+interface StageStep5ReadAndTypeProps {
+  story: StoryPart;
+  words350: readonly Word350Entry[];
+  oxford: readonly OxfordWord[];
+  myWords: readonly MyWordRecord[];
+  pickedWords: string[];
+  audioSpeed: 0.75 | 1 | 1.25;
+  showArabic: boolean;
+  showDraftArabic?: boolean;
+  initialResume?: StageStepResume;
+  sessionPaused?: boolean;
+  onChangeSpeed: (speed: 0.75 | 1 | 1.25) => void;
+  onUpsertWord: (word: MyWordRecord) => Promise<unknown>;
+  onRecordMetrics: (metrics: {
+    accuracyPct: number;
+    wpm: number;
+    missedWords: string[];
+    missedSentences: string[];
+  }) => void;
+  onProgressReport?: (
+    patch: Partial<StageStepResume> & { itemIndex: number; itemTotal: number },
+  ) => void;
+  onBackStep?: () => void;
+  onCompleteStep: () => void;
+}
+
+export function StageStep5ReadAndType({
+  story,
+  words350,
+  oxford,
+  myWords,
+  pickedWords,
+  audioSpeed,
+  showArabic,
+  showDraftArabic = true,
+  initialResume,
+  sessionPaused = false,
+  onChangeSpeed,
+  onUpsertWord,
+  onRecordMetrics,
+  onProgressReport,
+  onBackStep,
+  onCompleteStep,
+}: StageStep5ReadAndTypeProps) {
+  const pages: StoryPage[] = useMemo(() => {
+    if (story.pages.length > 0) return story.pages;
+    return [
+      {
+        pageNumber: 1,
+        text: story.sentences.map((s) => s.text).join(" "),
+        imageUrl: null,
+        phrases: story.sentences.slice(0, 6).map((s) => s.text),
+      },
+    ];
+  }, [story.pages, story.sentences]);
+
+  const initialPageIdx = Math.max(
+    0,
+    Math.min(Math.max(0, pages.length - 1), initialResume?.step5PageIndex ?? 0),
+  );
+
+  const [mode, setMode] = useState<Step5Mode>(() =>
+    mapResumeModeToInternal(initialResume?.step5Mode),
+  );
+  const [activePageIndex, setActivePageIndex] = useState(initialPageIdx);
+  const [selectedTapWord, setSelectedTapWord] = useState<string | null>(null);
+  const [showPagesModal, setShowPagesModal] = useState(false);
+  const [pagesModalPage, setPagesModalPage] = useState(0);
+
+  const [typingSource, setTypingSource] = useState<"phrases" | "sentences">(
+    initialResume?.typingSource ?? "phrases",
+  );
+  const [promptIdx, setPromptIdx] = useState(initialResume?.typingPromptIndex ?? 0);
+  const [typistResetNonce, setTypistResetNonce] = useState(0);
+  const [isTypingMidPhrase, setIsTypingMidPhrase] = useState(false);
+  const [showHint, setShowHint] = useState(false);
+  const [showSettingsDrawer, setShowSettingsDrawer] = useState(false);
+  const [showFullStoryModal, setShowFullStoryModal] = useState(false);
+  const [storyModalPage, setStoryModalPage] = useState(0);
+  const [autoReplay10s, setAutoReplay10s] = useState(true);
+  const [lenientPunctuation, setLenientPunctuation] = useState(true);
+
+  const [activeQuizWord, setActiveQuizWord] = useState<{
+    word: string;
+    sentence: string;
+  } | null>(null);
+  const [quizWrongIndices, setQuizWrongIndices] = useState<number[]>([]);
+  const [quizSolved, setQuizSolved] = useState(false);
+  const [quizRevealed, setQuizRevealed] = useState(false);
+
+  const [correctChars, setCorrectChars] = useState(0);
+  const [totalKeystrokes, setTotalKeystrokes] = useState(0);
+  const [typingElapsedMs, setTypingElapsedMs] = useState(0);
+  const [missedWords, setMissedWords] = useState<string[]>([]);
+  const [missedSentences, setMissedSentences] = useState<string[]>([]);
+  const [completedIndices, setCompletedIndices] = useState<number[]>(
+    initialResume?.completedTypingIndices ?? [],
+  );
+
+  const resumeBufferRef = useRef(initialResume?.typingValue ?? "");
+  const metricsBus = useMemo(() => createTypistMetricsBus(), []);
+  const stuckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const quizAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const quizzedWordsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      audioManager.stop();
+      if (stuckTimerRef.current) clearTimeout(stuckTimerRef.current);
+      if (quizAdvanceTimerRef.current) clearTimeout(quizAdvanceTimerRef.current);
+    };
+  }, []);
+
+  const activePage = pages[activePageIndex] ?? pages[0]!;
+
+  useEffect(() => {
+    const nextPage = pages[activePageIndex + 1];
+    const resolved = resolveMediaUrl(nextPage?.imageUrl);
+    if (!resolved || typeof Image === "undefined") return;
+    const img = new Image();
+    img.src = resolved;
+    if (typeof img.decode === "function") {
+      void img.decode().catch(() => {});
+    }
+  }, [pages, activePageIndex]);
+
+  const typingPrompts = useMemo(() => {
+    if (typingSource === "sentences") {
+      return story.sentences.map((s) => s.text);
+    }
+    const pagePhrases = activePage.phrases;
+    if (pagePhrases.length >= 6) return pagePhrases.slice(0, 8);
+    const merged = pages.flatMap((p) => p.phrases);
+    if (merged.length > 0) return merged.slice(0, 8);
+    return story.sentences.slice(0, 6).map((s) => s.text);
+  }, [typingSource, activePage.phrases, pages, story.sentences]);
+
+  const safePromptIdx = Math.max(0, Math.min(Math.max(0, typingPrompts.length - 1), promptIdx));
+  const currentPrompt = typingPrompts[safePromptIdx] ?? typingPrompts[0] ?? "";
+  const coverImageUrl = resolveMediaUrl(story.coverUrl) ?? resolveMediaUrl(activePage.imageUrl);
+
+  const newWordsSet = useMemo(() => {
+    const s = new Set<string>(pickedWords.map((w) => w.toLowerCase()));
+    for (const sent of story.sentences) {
+      for (const w of sent.newWords) s.add(w.toLowerCase());
+    }
+    return s;
+  }, [pickedWords, story.sentences]);
+
+  const { accuracyPct, wpm } = useMemo(
+    () =>
+      computeTypingMetrics({
+        correctChars,
+        totalKeystrokes,
+        elapsedMs: typingElapsedMs,
+      }),
+    [correctChars, totalKeystrokes, typingElapsedMs],
+  );
+
+  useEffect(() => {
+    onRecordMetrics({
+      accuracyPct,
+      wpm,
+      missedWords,
+      missedSentences,
+    });
+  }, [accuracyPct, wpm, missedWords, missedSentences, onRecordMetrics]);
+
+  useEffect(() => {
+    const itemIndex = mode === "typing_phrases" ? safePromptIdx + 1 : activePageIndex + 1;
+    const itemTotal = mode === "typing_phrases" ? typingPrompts.length : pages.length;
+    onProgressReport?.({
+      step5Mode: mapInternalModeToResume(mode),
+      step5PageIndex: activePageIndex,
+      typingSource,
+      typingPromptIndex: safePromptIdx,
+      typingValue: resumeBufferRef.current,
+      completedTypingIndices: completedIndices,
+      itemIndex,
+      itemTotal,
+    });
+  }, [
+    mode,
+    activePageIndex,
+    typingSource,
+    safePromptIdx,
+    typingPrompts.length,
+    pages.length,
+    completedIndices,
+  ]);
+
+  useEffect(() => {
+    if (sessionPaused) {
+      audioManager.stop();
+    }
+  }, [sessionPaused]);
+
+  const scheduleStuckReplay = useCallback(() => {
+    if (stuckTimerRef.current) {
+      clearTimeout(stuckTimerRef.current);
+      stuckTimerRef.current = null;
+    }
+    if (mode !== "typing_phrases" || !autoReplay10s || activeQuizWord || sessionPaused) return;
+    stuckTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) {
+        audioManager.speakText(currentPrompt, audioSpeed);
+      }
+    }, 10_000);
+  }, [mode, autoReplay10s, activeQuizWord, sessionPaused, currentPrompt, audioSpeed]);
+
+  useEffect(() => {
+    scheduleStuckReplay();
+    return () => {
+      if (stuckTimerRef.current) {
+        clearTimeout(stuckTimerRef.current);
+        stuckTimerRef.current = null;
+      }
+    };
+  }, [scheduleStuckReplay]);
+
+  useEffect(() => {
+    if (mode !== "typing_phrases") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        audioManager.speakText(currentPrompt, audioSpeed);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mode, currentPrompt, audioSpeed]);
+
+  const inspectedInfo = useMemo(() => {
+    if (!selectedTapWord) return null;
+    const clean = selectedTapWord.toLowerCase();
+    const w350 = words350.find((w) => w.word.toLowerCase() === clean);
+    const ox = oxford.find((o) => o.word.toLowerCase() === clean);
+    const mine = myWords.find((m) => m.word.toLowerCase() === clean);
+    const arResolved = resolveDisplayArabic(showArabic, clean, w350?.arMeaning ?? mine?.meaningAr, {
+      showDraftArabic,
+      kind: "word",
+    });
+    return {
+      word: clean,
+      pos: w350?.pos ?? ox?.pos ?? mine?.pos ?? "word",
+      ar: arResolved,
+      example: w350?.exampleEn ?? mine?.examples[0] ?? null,
+    };
+  }, [selectedTapWord, words350, oxford, myWords, showArabic, showDraftArabic]);
+
+  const quizQuestion = useMemo(() => {
+    if (!activeQuizWord) return null;
+    return buildWordQuizQuestion({
+      targetWord: activeQuizWord.word,
+      sentence: activeQuizWord.sentence,
+      words350,
+      oxford,
+      myWords,
+    });
+  }, [activeQuizWord, words350, oxford, myWords]);
+
+  const goToNextPromptOrSummary = () => {
+    setActiveQuizWord(null);
+    resumeBufferRef.current = "";
+    setIsTypingMidPhrase(false);
+    setShowHint(false);
+    if (safePromptIdx < typingPrompts.length - 1) {
+      setPromptIdx(safePromptIdx + 1);
+    } else {
+      setSelectedTapWord(null);
+      setMode("read_along");
+    }
+  };
+
+  const advanceTypingPrompt = (completedText: string) => {
+    setCompletedIndices((prev) => (prev.includes(safePromptIdx) ? prev : [...prev, safePromptIdx]));
+
+    const candidates = new Set<string>([
+      ...pickedWords.map((w) => w.toLowerCase()),
+      ...story.sentences.flatMap((s) => s.newWords.map((w) => w.toLowerCase())),
+    ]);
+    const matchedQuizWord = Array.from(candidates).find(
+      (w) =>
+        !quizzedWordsRef.current.has(w) &&
+        new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(completedText),
+    );
+
+    if (matchedQuizWord && !activeQuizWord) {
+      quizzedWordsRef.current.add(matchedQuizWord);
+      setActiveQuizWord({ word: matchedQuizWord, sentence: completedText });
+      setQuizWrongIndices([]);
+      setQuizSolved(false);
+      setQuizRevealed(false);
+      return;
+    }
+
+    goToNextPromptOrSummary();
+  };
+
+  const handleTypistFirstWrong = useCallback(
+    ({ matchedLength, target }: { matchedLength: number; wrongChar: string; target: string }) => {
+      const tokenIdx = target.slice(0, matchedLength).split(/\s+/).length - 1;
+      const errWord = target
+        .split(/\s+/)
+        [tokenIdx]?.toLowerCase()
+        .replace(/[^a-z']/g, "");
+      if (errWord) {
+        setMissedWords((prev) => (prev.includes(errWord) ? prev : [...prev, errWord]));
+      }
+      setMissedSentences((prev) => (prev.includes(target) ? prev : [...prev, target]));
+    },
+    [],
+  );
+
+  const handleTypistComplete = (stats: TypistMetricsSnapshot) => {
+    setCorrectChars((c) => c + stats.correctKeystrokes);
+    setTotalKeystrokes((k) => k + stats.totalKeystrokes);
+    setTypingElapsedMs((ms) => ms + stats.elapsedMs);
+    resumeBufferRef.current = "";
+    advanceTypingPrompt(currentPrompt);
+  };
+
+  const persistQuizRating = (
+    wordStr: string,
+    sentence: string,
+    rating: "Good" | "Hard" | "Again",
+  ) => {
+    const clean = wordStr.toLowerCase();
+    const existing = myWords.find((m) => m.word.toLowerCase() === clean);
+    if (existing) {
+      void onUpsertWord(rateMyWordWithFsrs(existing, rating));
+      return;
+    }
+    const w350 = words350.find((w) => w.word.toLowerCase() === clean);
+    const ox = oxford.find((o) => o.word.toLowerCase() === clean);
+    const created = createMyWordRecord({
+      word: clean,
+      pos: w350?.pos ?? ox?.pos ?? "word",
+      meaningAr: w350?.arMeaning ?? null,
+      examples: [sentence],
+      source: {
+        stageId: story.id,
+        part: story.partNumber,
+        stepName: "Word quiz",
+        sentenceText: sentence,
+      },
+    });
+    void onUpsertWord(rateMyWordWithFsrs(created, rating));
+  };
+
+  const handleQuizChoice = (optIdx: number) => {
+    if (!quizQuestion || quizSolved || quizRevealed || !activeQuizWord) return;
+    if (optIdx === quizQuestion.correctIndex) {
+      setQuizSolved(true);
+      persistQuizRating(
+        quizQuestion.word,
+        activeQuizWord.sentence,
+        quizWrongIndices.length > 0 ? "Hard" : "Good",
+      );
+      if (quizAdvanceTimerRef.current) clearTimeout(quizAdvanceTimerRef.current);
+      quizAdvanceTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) goToNextPromptOrSummary();
+      }, 500);
+    } else {
+      const nextWrong = [...quizWrongIndices, optIdx];
+      setQuizWrongIndices(nextWrong);
+      if (nextWrong.length >= 2) {
+        setQuizRevealed(true);
+        persistQuizRating(quizQuestion.word, activeQuizWord.sentence, "Again");
+      }
+    }
+  };
+
+  const maskedHint = useMemo(() => {
+    const words = currentPrompt.split(" ");
+    const currentBuf = showHint ? metricsBus.getSnapshot().buffer : "";
+    const typedWords = currentBuf.trim() ? currentBuf.trim().split(/\s+/) : [];
+    const targetWord = words[Math.max(0, typedWords.length - 1)] ?? words[0] ?? "";
+    if (targetWord.length <= 1) return targetWord;
+    return `${targetWord[0]} ${"_ ".repeat(Math.min(6, targetWord.length - 1)).trim()}`;
+  }, [currentPrompt, showHint, metricsBus]);
+
+  const enterTypingMode = () => {
+    audioManager.stop();
+    setTypingSource("phrases");
+    setPromptIdx(0);
+    resumeBufferRef.current = "";
+    setTypistResetNonce((n) => n + 1);
+    setIsTypingMidPhrase(false);
+    setMode("typing_phrases");
+  };
+
+  const jumpReadingPage = (nextIdx: number) => {
+    audioManager.stop();
+    const clamped = Math.max(0, Math.min(pages.length - 1, nextIdx));
+    setActivePageIndex(clamped);
+    setSelectedTapWord(null);
+  };
+
+  useRegisterSessionFooter(
+    mode === "reading_pages"
+      ? {
+          backLabel: "Back",
+          backDisabled: activePageIndex <= 0 && !onBackStep,
+          onBack: () => {
+            audioManager.stop();
+            if (activePageIndex > 0) {
+              jumpReadingPage(activePageIndex - 1);
+            } else {
+              onBackStep?.();
+            }
+          },
+          primaryLabel: activePageIndex < pages.length - 1 ? "Next page" : "Type phrases",
+          onPrimary: () => {
+            audioManager.stop();
+            if (activePageIndex < pages.length - 1) {
+              jumpReadingPage(activePageIndex + 1);
+            } else {
+              enterTypingMode();
+            }
+          },
+          pageIndex: activePageIndex,
+          totalPages: pages.length,
+          onJumpPage: jumpReadingPage,
+          modalOpen: showPagesModal,
+          centerStat: `Page ${activePageIndex + 1} of ${pages.length}`,
+        }
+      : mode === "typing_phrases"
+        ? {
+            backLabel: "Back",
+            onBack: () => {
+              audioManager.stop();
+              resumeBufferRef.current = "";
+              setIsTypingMidPhrase(false);
+              if (safePromptIdx > 0) {
+                setPromptIdx(safePromptIdx - 1);
+                setTypistResetNonce((n) => n + 1);
+              } else {
+                setMode("reading_pages");
+              }
+            },
+            primaryLabel: "Skip to Read along",
+            onPrimary: () => {
+              audioManager.stop();
+              setSelectedTapWord(null);
+              setMode("read_along");
+            },
+            typingInProgress: isTypingMidPhrase,
+            modalOpen: showFullStoryModal || showSettingsDrawer || Boolean(activeQuizWord),
+            centerStat: `${safePromptIdx + 1} of ${typingPrompts.length}`,
+          }
+        : mode === "read_along"
+          ? {
+              backLabel: "Back",
+              onBack: () => {
+                audioManager.stop();
+                setMode("typing_phrases");
+              },
+              primaryLabel: "Finish reading & typing",
+              onPrimary: () => {
+                audioManager.stop();
+                setMode("summary");
+              },
+              centerStat: "Read along",
+            }
+          : {
+              backLabel: "Back",
+              onBack: () => setMode("read_along"),
+              primaryLabel: "Next: Grammar",
+              onPrimary: () => {
+                audioManager.stop();
+                onCompleteStep();
+              },
+              centerStat: `${accuracyPct}% accuracy`,
+            },
+    [
+      mode,
+      activePageIndex,
+      pages.length,
+      safePromptIdx,
+      typingPrompts.length,
+      isTypingMidPhrase,
+      showPagesModal,
+      showFullStoryModal,
+      showSettingsDrawer,
+      activeQuizWord,
+      accuracyPct,
+      onBackStep,
+      onCompleteStep,
+    ],
+  );
+
+  /* ---------------- VIEW: 5A READING PAGES ---------------- */
+  if (mode === "reading_pages") {
+    const imgUrl = resolveMediaUrl(activePage.imageUrl);
+    const tokens = tokenizeSentenceWords(activePage.text);
+    const readParagraphs: FitParagraph[] = [
+      {
+        id: `read-page-${activePage.pageNumber}`,
+        text: activePage.text,
+        render: () => (
+          <p className="font-bold text-[#f4f1f0]">
+            {tokens.map((tok, i) =>
+              !tok.isWord ? (
+                <span key={i}>{tok.raw}</span>
+              ) : (
+                <button
+                  key={i}
+                  type="button"
+                  onClick={() => {
+                    setSelectedTapWord(tok.clean);
+                    audioManager.speakText(tok.clean);
+                  }}
+                  className={`inline rounded-md px-0.5 transition-colors hover:bg-[#2fd37a]/15 ${
+                    selectedTapWord === tok.clean
+                      ? "border-b-2 border-[#2fd37a] text-[#2fd37a]"
+                      : ""
+                  }`}
+                >
+                  {tok.raw}
+                </button>
+              ),
+            )}
+          </p>
+        ),
+      },
+    ];
+
+    const pagesPerModal = 6;
+    const totalPageModals = Math.max(1, Math.ceil(pages.length / pagesPerModal));
+    const safePagesModalPage = Math.min(totalPageModals - 1, Math.max(0, pagesModalPage));
+    const visibleModalPages = pages.slice(
+      safePagesModalPage * pagesPerModal,
+      (safePagesModalPage + 1) * pagesPerModal,
+    );
+
+    const readingMain = (
+      <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center rounded-full border border-[#2b2728] bg-[#1b1819] px-3.5 py-1.5 text-xs font-semibold text-[#a8a2a3]">
+            Reading · Page {activePageIndex + 1} of {pages.length}
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => audioManager.speakText(activePage.text, audioSpeed)}
+              className="dh-simple-btn dh-simple-btn-surface min-h-[44px] px-3.5 text-xs"
+            >
+              <Volume2 className="size-3.5" aria-hidden="true" />
+              <span>Listen</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPagesModalPage(Math.floor(activePageIndex / pagesPerModal));
+                setShowPagesModal(true);
+              }}
+              className="dh-simple-btn dh-simple-btn-surface min-h-[44px] px-3.5 text-xs"
+            >
+              <BookOpen className="size-3.5" aria-hidden="true" />
+              <span>Pages</span>
+            </button>
+            <button
+              type="button"
+              onClick={enterTypingMode}
+              className="dh-simple-btn dh-simple-btn-primary min-h-[44px] px-4 text-xs"
+            >
+              Type phrases ({Math.min(8, Math.max(6, activePage.phrases.length))})
+            </button>
+          </div>
+        </div>
+
+        <div className="dh-simple-card flex min-h-0 flex-1 flex-col overflow-hidden p-5 sm:p-6">
+          <FitText
+            minFontPx={24}
+            maxFontPx={56}
+            paragraphs={readParagraphs}
+            textKey={`5a-${story.id}-${activePageIndex}-${selectedTapWord ?? ""}`}
+          />
+        </div>
+
+        <div className="dh-simple-card flex min-h-[56px] shrink-0 flex-wrap items-center gap-3 px-4 py-2.5">
+          {inspectedInfo ? (
+            <>
+              <span className="text-sm font-bold text-[#2fd37a]">{inspectedInfo.word}</span>
+              <span className="text-xs text-[#a8a2a3]">{inspectedInfo.pos}</span>
+              {inspectedInfo.ar && (
+                <ArabicText
+                  text={inspectedInfo.ar.text}
+                  source={inspectedInfo.ar.source}
+                  fontSizePx={18}
+                  muted={true}
+                />
+              )}
+              {inspectedInfo.example && (
+                <span className="text-xs text-[#a8a2a3]">· {inspectedInfo.example}</span>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const rec = createMyWordRecord({
+                    word: inspectedInfo.word,
+                    pos: inspectedInfo.pos,
+                    meaningAr: inspectedInfo.ar?.text ?? null,
+                    examples: inspectedInfo.example ? [inspectedInfo.example] : [activePage.text],
+                    source: {
+                      stageId: story.id,
+                      part: story.partNumber,
+                      stepName: "Reading",
+                      sentenceText: activePage.text,
+                    },
+                  });
+                  void onUpsertWord(rec);
+                }}
+                className="ml-auto rounded-full bg-[#2fd37a]/15 px-3 py-1.5 text-xs font-semibold text-[#2fd37a] hover:bg-[#2fd37a]/25"
+              >
+                + Save word
+              </button>
+            </>
+          ) : (
+            <p className="text-xs text-[#a8a2a3]">Tap any word to hear it and see its meaning.</p>
+          )}
+        </div>
+      </div>
+    );
+
+    const readingSide = imgUrl ? (
+      <div className="aspect-[4/3] w-full overflow-hidden rounded-[22px] border border-[#2b2728] bg-[#1b1819] lg:aspect-auto lg:h-[clamp(260px,46vh,420px)]">
+        <img
+          src={imgUrl}
+          alt={`Illustration for page ${activePage.pageNumber}`}
+          className="dh-img-fade h-full w-full object-cover"
+          decoding="async"
+        />
+      </div>
+    ) : (
+      <div className="dh-simple-card flex flex-col justify-center space-y-2 p-6 text-sm text-[#a8a2a3]">
+        <p className="text-base font-bold text-[#f4f1f0]">
+          {story.title} · Page {activePage.pageNumber}
+        </p>
+        <p>Read carefully, tap unfamiliar words, then practice typing phrases.</p>
+      </div>
+    );
+
+    return (
+      <>
+        <StageColumns layout="aside" main={readingMain} side={readingSide} />
+
+        {showPagesModal && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Pages"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+            onClick={() => setShowPagesModal(false)}
+          >
+            <div
+              className="dh-simple-card flex w-full max-w-2xl flex-col gap-4 p-6"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-extrabold text-[#f4f1f0]">Pages ({pages.length})</h3>
+                <button
+                  type="button"
+                  onClick={() => setShowPagesModal(false)}
+                  aria-label="Close pages dialog"
+                  className="rounded-lg p-1.5 text-[#a8a2a3] hover:bg-[#231f21] hover:text-[#f4f1f0]"
+                >
+                  <X className="size-4" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {visibleModalPages.map((p) => {
+                  const realIdx = pages.findIndex((x) => x.pageNumber === p.pageNumber);
+                  const active = realIdx === activePageIndex;
+                  return (
+                    <button
+                      key={p.pageNumber}
+                      type="button"
+                      onClick={() => {
+                        jumpReadingPage(realIdx);
+                        setShowPagesModal(false);
+                      }}
+                      className={`flex items-start gap-3 rounded-[14px] border p-3.5 text-left transition-colors ${
+                        active
+                          ? "border-[#2fd37a] bg-[#2fd37a]/10 text-[#f4f1f0]"
+                          : "border-[#2b2728] bg-[#0f0d0e] text-[#a8a2a3] hover:bg-[#231f21] hover:text-[#f4f1f0]"
+                      }`}
+                    >
+                      <span className="dh-simple-tabular shrink-0 rounded-md bg-[#231f21] px-2 py-0.5 text-xs font-bold text-[#2fd37a]">
+                        P{p.pageNumber}
+                      </span>
+                      <span className="line-clamp-2 text-xs leading-relaxed">{p.text}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {totalPageModals > 1 && (
+                <div className="flex items-center justify-between pt-1">
+                  <button
+                    type="button"
+                    disabled={safePagesModalPage <= 0}
+                    onClick={() => setPagesModalPage((p) => Math.max(0, p - 1))}
+                    className="dh-simple-btn dh-simple-btn-surface min-h-[40px] px-3 text-xs"
+                  >
+                    <ChevronLeft className="size-4" aria-hidden="true" />
+                    <span>Prev</span>
+                  </button>
+                  <span className="text-xs text-[#a8a2a3]">
+                    {safePagesModalPage + 1} / {totalPageModals}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safePagesModalPage >= totalPageModals - 1}
+                    onClick={() => setPagesModalPage((p) => Math.min(totalPageModals - 1, p + 1))}
+                    className="dh-simple-btn dh-simple-btn-surface min-h-[40px] px-3 text-xs"
+                  >
+                    <span>Next</span>
+                    <ChevronRight className="size-4" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </>
+    );
+  }
+
+  /* ---------------- VIEW: 5C READ ALONG ---------------- */
+  if (mode === "read_along") {
+    return (
+      <Step5ReadAlongView
+        story={story}
+        audioSpeed={audioSpeed}
+        sessionPaused={sessionPaused}
+        coverImageUrl={coverImageUrl}
+        missedSentences={missedSentences}
+        newWordsSet={newWordsSet}
+        selectedTapWord={selectedTapWord}
+        onSelectTapWord={setSelectedTapWord}
+        inspectedInfo={inspectedInfo}
+      />
+    );
+  }
+
+  /* ---------------- VIEW: 5D SUMMARY ---------------- */
+  if (mode === "summary") {
+    return (
+      <div className="dh-fade-up mx-auto flex h-full min-h-0 w-full max-w-5xl flex-col justify-center gap-5 pb-[6vh]">
+        <div className="shrink-0">
+          <p className="text-xs font-semibold text-[#2fd37a]">Reading &amp; typing block done</p>
+          <h2 className="mt-1 text-3xl font-extrabold text-[#f4f1f0] sm:text-4xl">
+            Nice work, {story.title}
+          </h2>
+        </div>
+
+        <div className="grid shrink-0 grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="dh-simple-card p-4 sm:p-5">
+            <p className="dh-simple-tabular text-3xl font-extrabold text-[#2fd37a] sm:text-4xl">
+              {accuracyPct}%
+            </p>
+            <p className="mt-1 text-xs text-[#a8a2a3]">typing accuracy</p>
+          </div>
+          <div className="dh-simple-card p-4 sm:p-5">
+            <p className="dh-simple-tabular text-3xl font-extrabold text-[#2fd37a] sm:text-4xl">
+              {wpm}
+            </p>
+            <p className="mt-1 text-xs text-[#a8a2a3]">words per minute</p>
+          </div>
+          <div className="dh-simple-card p-4 sm:p-5">
+            <p className="dh-simple-tabular text-3xl font-extrabold text-[#2fd37a] sm:text-4xl">
+              {completedIndices.length}/{typingPrompts.length}
+            </p>
+            <p className="mt-1 text-xs text-[#a8a2a3]">phrases completed</p>
+          </div>
+          <div className="dh-simple-card p-4 sm:p-5">
+            <p className="dh-simple-tabular text-3xl font-extrabold text-[#2fd37a] sm:text-4xl">
+              {formatMmSs(typingElapsedMs / 1000)}
+            </p>
+            <p className="mt-1 text-xs text-[#a8a2a3]">active time</p>
+          </div>
+        </div>
+
+        <div className="grid shrink-0 items-start gap-4 md:grid-cols-2">
+          <div className="dh-simple-card space-y-2 p-5">
+            <h3 className="text-base font-bold text-[#f4f1f0]">Words to review</h3>
+            {missedWords.length === 0 ? (
+              <p className="text-sm text-[#a8a2a3]">Clean accuracy — zero missed words.</p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {missedWords.map((w) => (
+                  <span
+                    key={w}
+                    className="rounded-full border border-[#2b2728] bg-[#0f0d0e] px-3 py-1 text-xs font-semibold text-[#f4f1f0]"
+                  >
+                    {w}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="dh-simple-card space-y-2 p-5">
+            <h3 className="text-base font-bold text-[#f4f1f0]">Sentence to retry</h3>
+            <p className="text-sm text-[#a8a2a3]">
+              {missedSentences[0] ?? "No missed sentences in this block."}
+            </p>
+          </div>
+        </div>
+
+        {missedSentences.length > 0 && (
+          <div className="shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setPromptIdx(0);
+                resumeBufferRef.current = "";
+                setTypistResetNonce((n) => n + 1);
+                setIsTypingMidPhrase(false);
+                setMode("typing_phrases");
+              }}
+              className="dh-simple-btn dh-simple-btn-surface"
+            >
+              Retry missed
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  /* ---------------- VIEW: 5B TYPING PHRASES / SENTENCES + WORD QUIZ ---------------- */
+  const sentencesPerModal = 8;
+  const totalStoryModals = Math.max(1, Math.ceil(story.sentences.length / sentencesPerModal));
+  const safeStoryModalPage = Math.min(totalStoryModals - 1, Math.max(0, storyModalPage));
+  const visibleStorySentences = story.sentences.slice(
+    safeStoryModalPage * sentencesPerModal,
+    (safeStoryModalPage + 1) * sentencesPerModal,
+  );
+
+  return (
+    <>
+      <div className="mx-auto flex h-full min-h-0 w-full max-w-4xl flex-col gap-3 overflow-hidden">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center rounded-full border border-[#2b2728] bg-[#1b1819] px-3.5 py-1.5 text-xs font-semibold text-[#a8a2a3]">
+              Phrase {safePromptIdx + 1} of {typingPrompts.length} from this page
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setTypingSource((s) => (s === "phrases" ? "sentences" : "phrases"));
+                setPromptIdx(0);
+                resumeBufferRef.current = "";
+                setTypistResetNonce((n) => n + 1);
+                setIsTypingMidPhrase(false);
+              }}
+              className="dh-simple-btn dh-simple-btn-surface min-h-[40px] px-3.5 text-xs"
+            >
+              Mode: {typingSource === "phrases" ? "Key phrases" : "Full sentences"}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => audioManager.speakText(currentPrompt, audioSpeed)}
+              className="dh-simple-btn dh-simple-btn-surface min-h-[40px] px-3.5 text-xs"
+              aria-label="Replay audio (Tab)"
+            >
+              <RotateCcw className="size-3.5" aria-hidden="true" />
+              <span>Replay</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("reading_pages")}
+              className="dh-simple-btn dh-simple-btn-surface min-h-[40px] px-3.5 text-xs"
+            >
+              Show page
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setStoryModalPage(0);
+                setShowFullStoryModal(true);
+              }}
+              className="dh-simple-btn dh-simple-btn-surface min-h-[40px] px-3.5 text-xs"
+            >
+              Full story
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSettingsDrawer((v) => !v)}
+              className="dh-simple-btn dh-simple-btn-surface min-h-[40px] px-3.5 text-xs"
+            >
+              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+              <span>Settings</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 pb-[6vh] text-center">
+          {activeQuizWord && quizQuestion ? (
+            <div className="dh-simple-card dh-fade-up w-full max-w-2xl space-y-4 border-[#2fd37a]/50 p-6 text-left">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider text-[#2fd37a]">
+                  Quick word quiz · {quizQuestion.word}
+                </span>
+                <button
+                  type="button"
+                  onClick={goToNextPromptOrSummary}
+                  className="text-xs text-[#a8a2a3] hover:text-[#f4f1f0]"
+                >
+                  Skip
+                </button>
+              </div>
+              <p className="text-lg font-bold text-[#f4f1f0]">{quizQuestion.prompt}</p>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {quizQuestion.options.map((opt, idx) => {
+                  const isCorrect = idx === quizQuestion.correctIndex;
+                  const isWrongPicked = quizWrongIndices.includes(idx);
+                  const highlightGreen = (quizSolved || quizRevealed) && isCorrect;
+
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => handleQuizChoice(idx)}
+                      className={`dh-option-row flex items-center justify-between rounded-[14px] border text-left font-bold transition-colors ${
+                        highlightGreen
+                          ? "dh-correct-anim border-[#2fd37a] bg-[#2fd37a] text-[#072213]"
+                          : isWrongPicked
+                            ? "dh-wrong-shake border-[#ff5d5d] bg-[#ff5d5d]/15 text-[#ff5d5d]"
+                            : "border-[#2b2728] bg-[#0f0d0e] text-[#f4f1f0] hover:bg-[#231f21]"
+                      }`}
+                    >
+                      <span>
+                        {idx + 1}. {opt}
+                      </span>
+                      {highlightGreen && <Check className="size-4" aria-hidden="true" />}
+                    </button>
+                  );
+                })}
+              </div>
+              {quizRevealed && (
+                <button
+                  type="button"
+                  onClick={goToNextPromptOrSummary}
+                  className="dh-simple-btn dh-simple-btn-primary min-h-[44px] px-5 text-sm"
+                >
+                  Continue typing
+                </button>
+              )}
+            </div>
+          ) : (
+            <InlineTextTypist
+              targetText={currentPrompt}
+              initialBuffer={resumeBufferRef.current}
+              lenientPunctuation={lenientPunctuation}
+              active={mode === "typing_phrases" && !sessionPaused}
+              modalOpen={Boolean(activeQuizWord) || showFullStoryModal || showSettingsDrawer}
+              autoAdvanceDelayMs={500}
+              align="center"
+              ariaLabel="Type directly on the sentence"
+              textClassName="text-[clamp(30px,4.2vw,72px)] font-extrabold leading-[1.2] tracking-tight"
+              resetKey={`${typingSource}-${safePromptIdx}-${typistResetNonce}`}
+              metricsBus={metricsBus}
+              onDirtyChange={setIsTypingMidPhrase}
+              onFirstWrongChar={handleTypistFirstWrong}
+              onActivity={scheduleStuckReplay}
+              onComplete={handleTypistComplete}
+            />
+          )}
+
+          {showSettingsDrawer && (
+            <div className="dh-simple-card dh-fade-up grid w-full max-w-2xl gap-4 p-4 text-left sm:grid-cols-3">
+              <div>
+                <p className="mb-2 text-xs font-semibold text-[#a8a2a3]">Speed</p>
+                <div className="flex gap-2">
+                  {([0.75, 1, 1.25] as const).map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      data-active={audioSpeed === r}
+                      onClick={() => onChangeSpeed(r)}
+                      className="dh-simple-pill min-h-[36px] px-3 text-xs"
+                    >
+                      {r}x
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <p className="mb-2 text-xs font-semibold text-[#a8a2a3]">Auto replay when stuck</p>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    data-active={!autoReplay10s}
+                    onClick={() => setAutoReplay10s(false)}
+                    className="dh-simple-pill min-h-[36px] px-3 text-xs"
+                  >
+                    Off
+                  </button>
+                  <button
+                    type="button"
+                    data-active={autoReplay10s}
+                    onClick={() => setAutoReplay10s(true)}
+                    className="dh-simple-pill min-h-[36px] px-3 text-xs"
+                  >
+                    10 s
+                  </button>
+                </div>
+              </div>
+              <div>
+                <p className="mb-2 text-xs font-semibold text-[#a8a2a3]">Case and punctuation</p>
+                <button
+                  type="button"
+                  data-active={lenientPunctuation}
+                  onClick={() => setLenientPunctuation((v) => !v)}
+                  className="dh-simple-pill min-h-[36px] px-4 text-xs"
+                >
+                  {lenientPunctuation ? "Lenient" : "Strict"}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setShowHint((v) => !v)}
+              className="dh-simple-btn dh-simple-btn-surface min-h-[40px] px-4 text-xs"
+            >
+              <HelpCircle className="size-3.5" aria-hidden="true" />
+              <span>{showHint ? `Hint: ${maskedHint}` : "Hint"}</span>
+            </button>
+            <span className="text-xs text-[#a8a2a3]">
+              Start typing on the text · Tab replays audio · Backspace fixes mistakes.
+            </span>
+          </div>
+
+          <LiveTypistAccuracyPill
+            bus={metricsBus}
+            baseCorrectChars={correctChars}
+            baseTotalKeystrokes={totalKeystrokes}
+            baseElapsedMs={typingElapsedMs}
+            labelPrefix={`${safePromptIdx + 1} of ${typingPrompts.length}`}
+          />
+        </div>
+      </div>
+
+      {showFullStoryModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Full story sentences"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          onClick={() => setShowFullStoryModal(false)}
+        >
+          <div
+            className="dh-simple-card flex w-full max-w-2xl flex-col gap-4 p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-[#f4f1f0]">Full story</h3>
+              <button
+                type="button"
+                onClick={() => setShowFullStoryModal(false)}
+                aria-label="Close full story"
+                className="rounded-lg p-1.5 text-[#a8a2a3] hover:bg-[#231f21] hover:text-[#f4f1f0]"
+              >
+                <X className="size-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="grid gap-2">
+              {visibleStorySentences.map((s) => {
+                const idx = story.sentences.findIndex((x) => x.text === s.text);
+                const done = completedIndices.includes(idx);
+                const active = typingSource === "sentences" && idx === safePromptIdx;
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => {
+                      setTypingSource("sentences");
+                      setPromptIdx(idx);
+                      resumeBufferRef.current = "";
+                      setTypistResetNonce((n) => n + 1);
+                      setIsTypingMidPhrase(false);
+                      setShowFullStoryModal(false);
+                    }}
+                    className={`flex w-full items-center gap-3 rounded-[12px] border px-3.5 py-2.5 text-left text-sm transition-colors ${
+                      active
+                        ? "border-[#2fd37a] bg-[#2fd37a]/10 text-[#f4f1f0]"
+                        : "border-[#2b2728] bg-[#0f0d0e] text-[#f4f1f0] hover:bg-[#231f21]"
+                    }`}
+                  >
+                    <span
+                      className={`size-2.5 shrink-0 rounded-full ${
+                        done ? "bg-[#2fd37a]" : "bg-[#5d5658]"
+                      }`}
+                    />
+                    <span>{s.text}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {totalStoryModals > 1 && (
+              <div className="flex items-center justify-between pt-1">
+                <button
+                  type="button"
+                  disabled={safeStoryModalPage <= 0}
+                  onClick={() => setStoryModalPage((p) => Math.max(0, p - 1))}
+                  className="dh-simple-btn dh-simple-btn-surface min-h-[40px] px-3 text-xs"
+                >
+                  <ChevronLeft className="size-4" aria-hidden="true" />
+                  <span>Prev</span>
+                </button>
+                <span className="text-xs text-[#a8a2a3]">
+                  {safeStoryModalPage + 1} / {totalStoryModals}
+                </span>
+                <button
+                  type="button"
+                  disabled={safeStoryModalPage >= totalStoryModals - 1}
+                  onClick={() => setStoryModalPage((p) => Math.min(totalStoryModals - 1, p + 1))}
+                  className="dh-simple-btn dh-simple-btn-surface min-h-[40px] px-3 text-xs"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="size-4" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+interface Step5ReadAlongViewProps {
+  story: StoryPart;
+  audioSpeed: 0.75 | 1 | 1.25;
+  sessionPaused: boolean;
+  coverImageUrl: string | null;
+  missedSentences: readonly string[];
+  newWordsSet: ReadonlySet<string>;
+  selectedTapWord: string | null;
+  onSelectTapWord: (word: string) => void;
+  inspectedInfo: {
+    word: string;
+    pos: string;
+    ar: { text: string; source: "verified" | "draft" } | null;
+    example: string | null;
+  } | null;
+}
+
+function Step5ReadAlongView({
+  story,
+  audioSpeed,
+  sessionPaused,
+  coverImageUrl,
+  missedSentences,
+  newWordsSet,
+  selectedTapWord,
+  onSelectTapWord,
+  inspectedInfo,
+}: Step5ReadAlongViewProps) {
+  const player = useSubtitlePlayer({
+    sentences: story.sentences,
+    audioUrl: story.audioUrl,
+    explicitDurationSec: story.durationSec ?? null,
+    rate: audioSpeed,
+    paused: sessionPaused,
+    onAudioUnavailable: () => toast.info("Audio unavailable"),
+  });
+
+  const isPlaying = player.status === "playing";
+  const readAlongParagraphs: FitParagraph[] = useMemo(
+    () => [
+      {
+        id: `read-along-${story.id}`,
+        text: story.sentences.map((s) => s.text).join(" "),
+        render: () => (
+          <p className="font-bold text-[#f4f1f0]">
+            {story.sentences.map((s, sIdx) => {
+              const missed = missedSentences.includes(s.text);
+              const isActive = isPlaying && sIdx === player.activeIndex;
+              const tokens = tokenizeSentenceWords(s.text);
+              return (
+                <span
+                  key={sIdx}
+                  className={`mr-2 inline rounded-lg px-1 py-0.5 ${
+                    isActive
+                      ? "dh-subtitle-active text-[#f4f1f0]"
+                      : missed
+                        ? "border-b-2 border-[#ff5d5d]"
+                        : ""
+                  }`}
+                >
+                  {tokens.map((tok, tIdx) => {
+                    if (!tok.isWord) {
+                      return <span key={tIdx}>{tok.raw}</span>;
+                    }
+                    const isNewWord = newWordsSet.has(tok.clean);
+                    return (
+                      <button
+                        key={tIdx}
+                        type="button"
+                        onClick={() => {
+                          onSelectTapWord(tok.clean);
+                          player.playSingleSentence(sIdx);
+                        }}
+                        className={`inline rounded px-0.5 transition-colors hover:bg-[#231f21] ${
+                          selectedTapWord === tok.clean
+                            ? "bg-[#2fd37a]/20 text-[#2fd37a]"
+                            : isNewWord
+                              ? "border-b-2 border-[#2fd37a]"
+                              : ""
+                        }`}
+                      >
+                        {tok.raw}
+                      </button>
+                    );
+                  })}
+                </span>
+              );
+            })}
+          </p>
+        ),
+      },
+    ],
+    [
+      story.id,
+      story.sentences,
+      missedSentences,
+      newWordsSet,
+      selectedTapWord,
+      isPlaying,
+      player.activeIndex,
+      player.playSingleSentence,
+      onSelectTapWord,
+    ],
+  );
+
+  const readAlongMain = (
+    <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center rounded-full border border-[#2b2728] bg-[#1b1819] px-3.5 py-1.5 text-xs font-semibold text-[#2fd37a]">
+          Step C · Read along
+        </span>
+        <div className="flex items-center gap-2">
+          <span className="dh-simple-tabular rounded-full border border-[#2b2728] bg-[#1b1819] px-3 py-1.5 text-xs font-semibold text-[#a8a2a3]">
+            {formatMmSs(player.elapsedMs / 1000)} / {formatMmSs(player.totalDurationSec)}
+          </span>
+          <button
+            type="button"
+            onClick={() => player.togglePlayPause()}
+            aria-pressed={isPlaying}
+            className="dh-simple-btn dh-simple-btn-surface min-h-[44px] px-4 text-xs"
+          >
+            {isPlaying ? (
+              <Pause className="size-3.5" aria-hidden="true" />
+            ) : (
+              <Play className="size-3.5" aria-hidden="true" />
+            )}
+            <span>{isPlaying ? "Pause" : "Play all"}</span>
+          </button>
+        </div>
+      </div>
+
+      {player.warning && (
+        <p
+          role="status"
+          className="shrink-0 rounded-xl border border-[#ffb454]/40 bg-[#ffb454]/10 px-3 py-1.5 text-xs text-[#ffb454]"
+        >
+          {player.warning}
+        </p>
+      )}
+
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden py-1">
+        <FitText
+          minFontPx={24}
+          maxFontPx={56}
+          paragraphs={readAlongParagraphs}
+          textKey={`5c-${story.id}-${missedSentences.length}-${selectedTapWord ?? ""}`}
+        />
+
+        <div className="dh-simple-card flex min-h-[52px] shrink-0 flex-wrap items-center gap-3 px-4 py-2">
+          {inspectedInfo ? (
+            <>
+              <span className="text-sm font-bold text-[#2fd37a]">{inspectedInfo.word}</span>
+              <span className="text-xs text-[#a8a2a3]">{inspectedInfo.pos}</span>
+              {inspectedInfo.ar && (
+                <ArabicText
+                  text={inspectedInfo.ar.text}
+                  source={inspectedInfo.ar.source}
+                  fontSizePx={18}
+                  muted={true}
+                />
+              )}
+            </>
+          ) : (
+            <p className="text-xs text-[#a8a2a3]">
+              Tap any word to hear the sentence and check its meaning. Green underline shows new
+              words.
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  const readAlongCover = (
+    <div className="relative flex min-h-[160px] w-full flex-col justify-between overflow-hidden rounded-[24px] border border-[#2b2728] bg-[#164a41] p-5 lg:h-[clamp(300px,54vh,480px)] lg:p-6">
+      {coverImageUrl ? (
+        <>
+          <img
+            src={coverImageUrl}
+            alt={story.title}
+            className="dh-img-fade absolute inset-0 h-full w-full object-cover"
+          />
+          <div
+            aria-hidden="true"
+            className="absolute inset-0"
+            style={{
+              background: "linear-gradient(180deg, rgba(15, 13, 14, 0.16), rgba(15, 13, 14, 0.88))",
+            }}
+          />
+        </>
+      ) : null}
+      <div className="relative z-10 mt-auto space-y-1 pt-4">
+        <span className="text-xs font-bold uppercase tracking-wider text-[#2fd37a]">
+          {story.level} · Part {story.partNumber}
+        </span>
+        <p className="text-xl font-extrabold leading-tight text-[#f4f1f0] lg:text-2xl">
+          {story.title}
+        </p>
+      </div>
+    </div>
+  );
+
+  return <StageColumns layout="cover-left" main={readAlongMain} side={readAlongCover} />;
+}

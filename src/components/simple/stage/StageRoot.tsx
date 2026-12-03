@@ -1,0 +1,23 @@
+import { forwardRef, type ReactNode } from "react";
+
+interface StageRootProps {
+  children: ReactNode;
+  reduceMotion?: boolean;
+  className?: string;
+}
+
+export const StageRoot = forwardRef<HTMLDivElement, StageRootProps>(function StageRoot(
+  { children, reduceMotion = false, className = "" },
+  ref,
+) {
+  return (
+    <div
+      ref={ref}
+      data-reduce-motion={reduceMotion ? "true" : "false"}
+      style={{ colorScheme: "dark" }}
+      className={`dh-simple dh-stage-root fixed inset-0 z-50 grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden bg-[#0f0d0e] text-[#f4f1f0] ${className}`}
+    >
+      {children}
+    </div>
+  );
+});
