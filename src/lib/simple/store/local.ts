@@ -1,6 +1,8 @@
 import {
   simpleStoreSnapshotSchema,
+  stageSessionStateSchema,
   type GrammarProgressState,
+  type MistakeRecord,
   type MyWordRecord,
   type SimpleProgress,
   type SimpleSettings,
@@ -8,7 +10,8 @@ import {
   type StageReportRecord,
   type StageSessionState,
 } from "@/lib/simple/schemas";
-import type { SimpleStore } from "@/lib/simple/store/types";
+import { logPerfEvent } from "@/lib/simple/perf-logger";
+import type { RecordMistakeInput, SimpleStore } from "@/lib/simple/store/types";
 
 export const SIMPLE_STORE_KEY = "dh-simple-mode-v2";
 
@@ -47,23 +50,50 @@ export function createDefaultSnapshot(): SimpleStoreSnapshot {
       ruleAttempts: {},
       ruleFsrsCards: {},
     },
+    mistakes: [],
   });
 }
 
 let memorySnapshot: SimpleStoreSnapshot | null = null;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let flushIdleId: number | null = null;
 const listeners = new Set<() => void>();
 
 function notifyListeners(): void {
   listeners.forEach((cb) => cb());
 }
 
+function clearPendingFlush(): void {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  if (
+    flushIdleId !== null &&
+    typeof window !== "undefined" &&
+    typeof window.cancelIdleCallback === "function"
+  ) {
+    window.cancelIdleCallback(flushIdleId);
+    flushIdleId = null;
+  }
+}
+
 function writeSnapshotToStorageNow(snapshot: SimpleStoreSnapshot): void {
   if (typeof window === "undefined") return;
+  const startedAt =
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : 0;
   try {
     window.localStorage.setItem(SIMPLE_STORE_KEY, JSON.stringify(snapshot));
   } catch {
     // Ignore storage quota or security errors cleanly
+  }
+  if (startedAt > 0 && typeof performance !== "undefined") {
+    const dur = performance.now() - startedAt;
+    if (dur >= 12) {
+      logPerfEvent("store:localStorageWrite", `${Math.round(dur)}ms`, dur);
+    }
   }
 }
 
@@ -103,30 +133,51 @@ export function readSnapshotSync(): SimpleStoreSnapshot {
   return memorySnapshot;
 }
 
-function commitSnapshot(next: SimpleStoreSnapshot, immediate = false): SimpleStoreSnapshot {
-  const validated = simpleStoreSnapshotSchema.parse(next);
-  memorySnapshot = validated;
-  if (flushTimer !== null) {
-    clearTimeout(flushTimer);
-    flushTimer = null;
-  }
-  if (immediate || typeof window === "undefined") {
-    writeSnapshotToStorageNow(validated);
+function scheduleFlush(): void {
+  clearPendingFlush();
+  if (typeof window === "undefined") return;
+  if (typeof window.requestIdleCallback === "function") {
+    flushIdleId = window.requestIdleCallback(
+      () => {
+        flushIdleId = null;
+        if (memorySnapshot) writeSnapshotToStorageNow(memorySnapshot);
+      },
+      { timeout: 600 },
+    );
   } else {
     flushTimer = setTimeout(() => {
       flushTimer = null;
       if (memorySnapshot) writeSnapshotToStorageNow(memorySnapshot);
     }, 300);
   }
+}
+
+function commitSnapshot(next: SimpleStoreSnapshot, immediate = false): SimpleStoreSnapshot {
+  const startedAt =
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : 0;
+  const validated = simpleStoreSnapshotSchema.parse(next);
+  memorySnapshot = validated;
+  if (immediate || typeof window === "undefined") {
+    clearPendingFlush();
+    writeSnapshotToStorageNow(validated);
+  } else {
+    scheduleFlush();
+  }
+  if (startedAt > 0 && typeof performance !== "undefined") {
+    logPerfEvent(
+      "store:commitSnapshot",
+      immediate ? "immediate" : "deferred",
+      performance.now() - startedAt,
+    );
+  }
   notifyListeners();
   return validated;
 }
 
 export function flushSimpleStoreNow(): void {
-  if (flushTimer !== null) {
-    clearTimeout(flushTimer);
-    flushTimer = null;
-  }
+  clearPendingFlush();
   if (memorySnapshot) {
     writeSnapshotToStorageNow(memorySnapshot);
   }
@@ -179,18 +230,29 @@ export const localSimpleStore: SimpleStore = {
   },
 
   async saveStageState(state: StageSessionState): Promise<StageSessionState> {
+    const startedAt =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : 0;
+    const validState = stageSessionStateSchema.parse(state);
     const cur = readSnapshotSync();
-    commitSnapshot(
-      {
-        ...cur,
-        stageStates: {
-          ...cur.stageStates,
-          [state.stageId]: state,
-        },
+    memorySnapshot = {
+      ...cur,
+      stageStates: {
+        ...cur.stageStates,
+        [validState.stageId]: validState,
       },
-      false,
-    );
-    return state;
+    };
+    scheduleFlush();
+    if (startedAt > 0 && typeof performance !== "undefined") {
+      logPerfEvent(
+        "store:saveStageState",
+        `step ${validState.currentStep}`,
+        performance.now() - startedAt,
+      );
+    }
+    notifyListeners();
+    return validState;
   },
 
   async saveReport(report: StageReportRecord): Promise<StageReportRecord> {
@@ -218,15 +280,65 @@ export const localSimpleStore: SimpleStore = {
     return updated.grammar;
   },
 
+  async listMistakes(): Promise<MistakeRecord[]> {
+    return readSnapshotSync().mistakes;
+  },
+
+  async recordMistake(input: RecordMistakeInput): Promise<MistakeRecord> {
+    const cur = readSnapshotSync();
+    const now = new Date().toISOString();
+    const normPrompt = input.prompt.trim().toLowerCase();
+    const normCorrect = input.correctAnswer.trim().toLowerCase();
+    const existingIdx = cur.mistakes.findIndex(
+      (m) =>
+        (input.id && m.id === input.id) ||
+        (m.kind === input.kind &&
+          m.prompt.trim().toLowerCase() === normPrompt &&
+          m.correctAnswer.trim().toLowerCase() === normCorrect),
+    );
+    const existing = existingIdx >= 0 ? cur.mistakes[existingIdx] : undefined;
+    const record: MistakeRecord = {
+      id:
+        existing?.id ??
+        input.id ??
+        `mistake-${input.kind}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      kind: input.kind,
+      prompt: input.prompt,
+      userAnswer: input.userAnswer,
+      correctAnswer: input.correctAnswer,
+      whyWrong: input.whyWrong ?? null,
+      whyRight: input.whyRight ?? null,
+      ruleId: input.ruleId ?? null,
+      wordId: input.wordId ?? null,
+      stageId: input.stageId ?? null,
+      sourceLabel: input.sourceLabel,
+      count: existing ? existing.count + 1 : 1,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    const others = cur.mistakes.filter((_, idx) => idx !== existingIdx);
+    const nextMistakes = [record, ...others].slice(0, 200);
+    commitSnapshot({ ...cur, mistakes: nextMistakes }, true);
+    return record;
+  },
+
+  async removeMistake(id: string): Promise<void> {
+    const cur = readSnapshotSync();
+    const nextMistakes = cur.mistakes.filter((m) => m.id !== id);
+    commitSnapshot({ ...cur, mistakes: nextMistakes }, true);
+  },
+
+  async clearMistakes(): Promise<void> {
+    const cur = readSnapshotSync();
+    commitSnapshot({ ...cur, mistakes: [] }, true);
+  },
+
   async getSnapshot(): Promise<SimpleStoreSnapshot> {
     return readSnapshotSync();
   },
 
   async resetAll(): Promise<SimpleStoreSnapshot> {
-    if (flushTimer !== null) {
-      clearTimeout(flushTimer);
-      flushTimer = null;
-    }
+    clearPendingFlush();
     const fresh = createDefaultSnapshot();
     memorySnapshot = fresh;
     if (typeof window !== "undefined") {

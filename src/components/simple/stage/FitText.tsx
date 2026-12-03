@@ -13,8 +13,10 @@ interface FitTextProps {
   maxFontPx?: number;
   paragraphs?: readonly FitParagraph[];
   textKey?: string | number;
+  lockSize?: boolean;
   centerVertically?: boolean;
   maxWidthCh?: boolean;
+  leadingClassName?: string;
   className?: string;
   onFontSizeChange?: (fontSizePx: number) => void;
   onPageChange?: (pageIndex: number, totalPages: number) => void;
@@ -26,8 +28,10 @@ export function FitText({
   maxFontPx = 56,
   paragraphs,
   textKey = "",
+  lockSize = false,
   centerVertically = true,
   maxWidthCh = true,
+  leadingClassName = "leading-[1.5]",
   className = "",
   onFontSizeChange,
   onPageChange,
@@ -58,6 +62,7 @@ export function FitText({
     minFontPx: clampedMin,
     maxFontPx: clampedMax,
     textKey: computedKey,
+    lockSize,
   });
 
   useEffect(() => {
@@ -91,7 +96,7 @@ export function FitText({
         <div
           ref={measureRef}
           style={{ fontSize: `${fontSizePx}px` }}
-          className={`w-full space-y-4 leading-[1.5] ${maxWidthCh ? "max-w-[70ch]" : ""}`}
+          className={`w-full space-y-5 ${leadingClassName} ${maxWidthCh ? "max-w-[70ch]" : ""}`}
         >
           {children
             ? children(fontSizePx)

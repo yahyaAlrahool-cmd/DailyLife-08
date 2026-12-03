@@ -11,6 +11,7 @@ import {
 import { formatMmSs } from "@/lib/simple/session-timer";
 import { useRegisterSessionFooter } from "@/components/simple/SessionWorkspaceContext";
 import { StageColumns } from "@/components/simple/stage/StageColumns";
+import { HelperDock } from "@/components/simple/stage/HelperDock";
 
 interface StageStep1ListenProps {
   story: StoryPart;
@@ -307,9 +308,9 @@ export function StageStep1Listen({
             </div>
           </div>
 
-          {showSettings && (
-            <div className="dh-simple-card dh-fade-up flex shrink-0 flex-wrap items-center justify-between gap-3 p-3.5 text-xs">
-              <span className="font-semibold text-[#f4f1f0]">Default playback speed</span>
+          <HelperDock title="Listening settings" open={showSettings} onOpenChange={setShowSettings}>
+            <div className="space-y-2.5 text-xs">
+              <p className="font-semibold text-[#a8a2a3]">Playback speed</p>
               <div className="flex gap-2">
                 {([0.75, 1, 1.25] as const).map((rate) => (
                   <button
@@ -317,14 +318,14 @@ export function StageStep1Listen({
                     type="button"
                     data-active={audioSpeed === rate}
                     onClick={() => onChangeSpeed(rate)}
-                    className="dh-simple-pill min-h-[40px] px-3 text-xs"
+                    className="dh-simple-pill min-h-[38px] px-3 text-xs"
                   >
                     {rate}x
                   </button>
                 ))}
               </div>
             </div>
-          )}
+          </HelperDock>
         </div>
       }
     />

@@ -14,6 +14,8 @@ export interface GrammarExerciseItem {
   orderedTokens?: string[];
   scrambledLetters?: string[];
   explanation: string;
+  whyWrong?: string | null;
+  wrongReasons?: Record<string, string>;
 }
 
 const GAP_DISTRACTORS: Record<string, string[]> = {
@@ -97,7 +99,7 @@ function makeFillGap(rule: GrammarRule, exampleEn: string, idx: number): Grammar
     hint: rule.formula,
     options: deterministicShuffle(Array.from(uniqueOpts), rule.id * 31 + idx),
     correctAnswer: targetWord,
-    explanation: rule.usage,
+    explanation: rule.usage ?? "",
   };
 }
 
@@ -115,7 +117,7 @@ function makeWordOrder(rule: GrammarRule, exampleEn: string, idx: number): Gramm
     options: shuffled,
     orderedTokens: words,
     correctAnswer: cleanSentence,
-    explanation: rule.usage,
+    explanation: rule.usage ?? "",
   };
 }
 
@@ -133,7 +135,7 @@ function makeScramble(rule: GrammarRule, exampleEn: string, idx: number): Gramma
     options: [focus],
     scrambledLetters: letters,
     correctAnswer: focus,
-    explanation: rule.usage,
+    explanation: rule.usage ?? "",
   };
 }
 
@@ -170,7 +172,7 @@ function makeFixError(rule: GrammarRule, exampleEn: string, idx: number): Gramma
     hint: rule.formula,
     options,
     correctAnswer: correct,
-    explanation: rule.usage,
+    explanation: rule.usage ?? "",
   };
 }
 

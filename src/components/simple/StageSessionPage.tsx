@@ -26,7 +26,8 @@ import {
   useSimpleStoreActions,
   useSimpleStoreSelector,
 } from "@/lib/simple/store/useSimpleStore";
-import { flushSimpleStoreNow } from "@/lib/simple/store/local";
+import { flushSimpleStoreNow, readSnapshotSync } from "@/lib/simple/store/local";
+import { attachFreezeObserver, isFreezeLoggerArmed, logPerfEvent } from "@/lib/simple/perf-logger";
 import { audioManager } from "@/lib/simple/audio/audio-manager";
 import { evaluatePageArrowKey } from "@/lib/simple/navigator-state";
 import { useSessionTimerController, useSessionTimerStatus } from "@/lib/simple/session-timer";
@@ -138,12 +139,11 @@ function createFreshSessionState(stageId: string, step = 1): StageSessionState {
 
 export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps) {
   const navigate = useNavigate();
-  const { settings, progress, myWords, existingSaved, reports, grammar } = useSimpleStoreSelector(
+  const { settings, progress, myWords, reports, grammar } = useSimpleStoreSelector(
     (s) => ({
       settings: s.settings,
       progress: s.progress,
       myWords: s.myWords,
-      existingSaved: s.stageStates[stageId] ?? null,
       reports: s.reports,
       grammar: s.grammar,
     }),
@@ -152,10 +152,12 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
   const { updateSettings, updateProgress, updateGrammar, upsertWord, saveStageState, saveReport } =
     useSimpleStoreActions();
 
+  const initialSaved = useMemo(() => readSnapshotSync().stageStates[stageId] ?? null, [stageId]);
+
   const [session, setSession] = useState<StageSessionState>(() =>
-    existingSaved
+    initialSaved
       ? {
-          ...existingSaved,
+          ...initialSaved,
           ...(initialStep ? { currentStep: Math.min(9, Math.max(1, initialStep)) } : {}),
         }
       : createFreshSessionState(stageId, initialStep ?? 1),
@@ -207,7 +209,7 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
   const totalPlannedSec = plan.perStageMinutes * 60;
   const timerController = useSessionTimerController(
     totalPlannedSec,
-    existingSaved?.activeElapsedSec ?? 0,
+    initialSaved?.activeElapsedSec ?? 0,
   );
   const timerStatus = useSessionTimerStatus(timerController);
   const lang = settings.uiLang;
@@ -232,8 +234,10 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
 
   useEffect(() => {
     mountedRef.current = true;
+    const detachFreeze = isFreezeLoggerArmed() ? attachFreezeObserver() : null;
     return () => {
       mountedRef.current = false;
+      detachFreeze?.();
       audioManager.stop();
       if (stepBannerTimerRef.current) {
         clearTimeout(stepBannerTimerRef.current);
@@ -402,6 +406,7 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
 
   const advanceToStep = useCallback(
     (nextStep: number, accuracyForCurrent?: number) => {
+      logPerfEvent("stage:advanceStep", `-> step ${nextStep}`);
       audioManager.stop();
       const nowElapsed = timerController.getActiveElapsedSec();
       const elapsedForStep = Math.max(1, nowElapsed - stepStartElapsedRef.current);

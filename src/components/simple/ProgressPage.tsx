@@ -4,7 +4,7 @@ import { useSimpleStore } from "@/lib/simple/store/useSimpleStore";
 import { UI_STRINGS, pickUi } from "@/content/simple/ui-strings";
 
 export function ProgressPage() {
-  const { myWords, progress, reports, grammar, settings } = useSimpleStore();
+  const { myWords, mistakes, progress, reports, grammar, settings } = useSimpleStore();
   const lang = settings.uiLang;
 
   const recent5 = useMemo(() => reports.slice(-5), [reports]);
@@ -31,8 +31,8 @@ export function ProgressPage() {
         </h1>
       </header>
 
-      {/* Top 3 Stat Cards */}
-      <div className="grid gap-4 sm:grid-cols-3">
+      {/* Top Stat Cards */}
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="dh-simple-card p-5">
           <p className="dh-simple-tabular text-4xl font-extrabold text-[#f4f1f0]">
             {myWords.length}
@@ -57,6 +57,15 @@ export function ProgressPage() {
             {pickUi(UI_STRINGS.progress.accuracy, lang)}
           </p>
         </div>
+        <Link
+          to="/words"
+          className="dh-simple-card flex flex-col justify-between p-5 hover:border-[#2fd37a]"
+        >
+          <p className="dh-simple-tabular text-4xl font-extrabold text-[#ffb454]">
+            {mistakes.length}
+          </p>
+          <p className="mt-1 text-xs text-[#a8a2a3]">Mistakes bank</p>
+        </Link>
       </div>
 
       {/* Last 5 Sessions + 17 Grammar Rules */}

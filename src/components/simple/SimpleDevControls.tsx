@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { Activity, Clock, RotateCcw, Unlock, Volume2, Wrench } from "lucide-react";
+import {
+  Activity,
+  Clock,
+  Copy,
+  Mic,
+  RotateCcw,
+  Trash2,
+  Unlock,
+  Volume2,
+  Wrench,
+} from "lucide-react";
 import { useSimpleStore } from "@/lib/simple/store/useSimpleStore";
 import {
   audioManager,
@@ -11,6 +21,21 @@ import {
   subscribeSubtitleTelemetry,
   type PlaybackTelemetrySnapshot,
 } from "@/lib/simple/subtitle-player";
+import {
+  getMicDiagnostics,
+  subscribeMicDiagnostics,
+  type MicDiagnosticsSnapshot,
+} from "@/lib/simple/useSpeechRecognition";
+import {
+  attachFreezeObserver,
+  clearFreezeLogs,
+  getFreezeLogs,
+  isFreezeLoggerArmed,
+  logPerfEvent,
+  setFreezeLoggerArmed,
+  subscribeFreezeLogs,
+  type FreezeLogEntry,
+} from "@/lib/simple/perf-logger";
 import { formatMmSs } from "@/lib/simple/session-timer";
 
 const BUILD_STAMP_KEY = "dh-simple-build-stamp";
@@ -70,6 +95,9 @@ function SimpleDevPanelBody({
   const [audioDiag, setAudioDiag] = useState<AudioDiagnosticsSnapshot>(() =>
     audioManager.getDiagnosticsSnapshot(),
   );
+  const [micDiag, setMicDiag] = useState<MicDiagnosticsSnapshot>(() => getMicDiagnostics());
+  const [freezeArmed, setFreezeArmed] = useState<boolean>(() => isFreezeLoggerArmed());
+  const [freezeLogs, setFreezeLogs] = useState<readonly FreezeLogEntry[]>(() => getFreezeLogs());
   const [stopwatchRunning, setStopwatchRunning] = useState(false);
   const [stopwatchMs, setStopwatchMs] = useState(0);
   const stopwatchStartPerfRef = useRef<number | null>(null);
@@ -92,6 +120,23 @@ function SimpleDevPanelBody({
   useEffect(() => {
     return subscribeAudioDiagnostics(setAudioDiag);
   }, []);
+
+  useEffect(() => {
+    return subscribeMicDiagnostics(setMicDiag);
+  }, []);
+
+  useEffect(() => {
+    const unsub = subscribeFreezeLogs(() => {
+      setFreezeLogs(getFreezeLogs());
+      setFreezeArmed(isFreezeLoggerArmed());
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!freezeArmed) return;
+    return attachFreezeObserver();
+  }, [freezeArmed]);
 
   useEffect(() => {
     return subscribeSubtitleTelemetry((snap) => {
@@ -353,6 +398,133 @@ function SimpleDevPanelBody({
         >
           Test audio
         </button>
+      </div>
+
+      {/* Mic check row (DEV only) */}
+      <div className="dh-simple-tabular flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[#2b2728] bg-[#0f0d0e] px-3 py-2 font-mono text-xs text-[#a8a2a3]">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-[#f4f1f0]">
+            <Mic className="size-3.5 text-[#2fd37a]" aria-hidden="true" />
+            Mic check
+          </span>
+          <span>
+            State:{" "}
+            <strong
+              className={
+                micDiag.state === "listening"
+                  ? "text-[#2fd37a]"
+                  : micDiag.state === "restarting" || micDiag.state === "error"
+                    ? "text-[#ffb454]"
+                    : "text-[#f4f1f0]"
+              }
+            >
+              {micDiag.state}
+            </strong>
+          </span>
+          <span>
+            Restarts: <strong className="text-[#f4f1f0]">{micDiag.restarts}</strong>
+          </span>
+          <span>
+            Last error:{" "}
+            <strong className={micDiag.lastError ? "text-[#ffb454]" : "text-[#2fd37a]"}>
+              {micDiag.lastError ?? "none"}
+            </strong>
+          </span>
+        </div>
+      </div>
+
+      {/* Freeze logger row (DEV only) */}
+      <div className="space-y-2 rounded-[10px] border border-[#2b2728] bg-[#0f0d0e] px-3 py-2 font-mono text-xs text-[#a8a2a3]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[#f4f1f0]">
+              <Activity className="size-3.5 text-[#ffb454]" aria-hidden="true" />
+              Freeze logger
+            </span>
+            <span className={freezeArmed ? "text-[#2fd37a]" : "text-[#a8a2a3]"}>
+              {freezeArmed ? "armed" : "off"} · {freezeLogs.length} events
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !freezeArmed;
+                setFreezeLoggerArmed(next);
+                setFreezeArmed(next);
+                setStatus(
+                  next
+                    ? "Freeze logger armed — captures long tasks (>=50ms) and stage events."
+                    : "Freeze logger turned off.",
+                );
+              }}
+              className="rounded border border-[#2b2728] bg-[#1b1819] px-2.5 py-1 text-[11px] font-semibold text-[#f4f1f0]"
+            >
+              {freezeArmed ? "Stop logger" : "Arm Freeze logger"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFreezeLoggerArmed(true);
+                setFreezeArmed(true);
+                logPerfEvent("manual:mark", stageId ?? "dev-panel");
+              }}
+              className="rounded border border-[#2b2728] bg-[#1b1819] px-2.5 py-1 text-[11px] font-semibold text-[#f4f1f0]"
+            >
+              Mark now
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const text = freezeLogs
+                  .map(
+                    (e) =>
+                      `${e.atIso} [${e.perfMs}ms] ${e.kind}${e.durationMs !== undefined ? ` (${e.durationMs}ms)` : ""}: ${e.detail}`,
+                  )
+                  .join("\n");
+                void navigator.clipboard?.writeText(text || "No freeze logs captured.");
+                setStatus("Copied freeze log to clipboard.");
+              }}
+              className="inline-flex items-center gap-1 rounded border border-[#2b2728] bg-[#1b1819] px-2.5 py-1 text-[11px] font-semibold text-[#f4f1f0]"
+            >
+              <Copy className="size-3" aria-hidden="true" />
+              <span>Copy</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                clearFreezeLogs();
+                setStatus("Cleared freeze log.");
+              }}
+              className="inline-flex items-center gap-1 rounded border border-[#2b2728] bg-[#1b1819] px-2.5 py-1 text-[11px] font-semibold text-[#a8a2a3]"
+            >
+              <Trash2 className="size-3" aria-hidden="true" />
+              <span>Clear</span>
+            </button>
+          </div>
+        </div>
+
+        {freezeLogs.length > 0 && (
+          <div className="space-y-0.5 border-t border-[#231f21] pt-1.5 text-[11px]">
+            {freezeLogs.slice(-10).map((entry) => (
+              <div key={entry.id} className="flex flex-wrap items-center gap-2">
+                <span className="text-[#5d5658]">{entry.atIso}</span>
+                <span
+                  className={
+                    entry.durationMs !== undefined && entry.durationMs >= 50
+                      ? "font-semibold text-[#ffb454]"
+                      : "text-[#2fd37a]"
+                  }
+                >
+                  {entry.kind}
+                  {entry.durationMs !== undefined ? ` (${entry.durationMs}ms)` : ""}
+                </span>
+                <span className="text-[#a8a2a3]">{entry.detail}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {status && (

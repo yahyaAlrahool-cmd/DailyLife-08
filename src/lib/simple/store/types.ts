@@ -1,5 +1,6 @@
 import type {
   GrammarProgressState,
+  MistakeRecord,
   MyWordRecord,
   SimpleProgress,
   SimpleSettings,
@@ -7,6 +8,10 @@ import type {
   StageReportRecord,
   StageSessionState,
 } from "@/lib/simple/schemas";
+
+export type RecordMistakeInput = Omit<MistakeRecord, "id" | "count" | "createdAt" | "updatedAt"> & {
+  id?: string;
+};
 
 export interface SimpleStore {
   getSettings(): Promise<SimpleSettings>;
@@ -28,6 +33,11 @@ export interface SimpleStore {
 
   getGrammarState(): Promise<GrammarProgressState>;
   saveGrammarState(state: GrammarProgressState): Promise<GrammarProgressState>;
+
+  listMistakes(): Promise<MistakeRecord[]>;
+  recordMistake(input: RecordMistakeInput): Promise<MistakeRecord>;
+  removeMistake(id: string): Promise<void>;
+  clearMistakes(): Promise<void>;
 
   getSnapshot(): Promise<SimpleStoreSnapshot>;
   resetAll(): Promise<SimpleStoreSnapshot>;

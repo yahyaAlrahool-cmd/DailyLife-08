@@ -128,11 +128,20 @@ export function StageAnalysisCard({
 
   return (
     <div className="dh-fade-up mx-auto flex h-full min-h-0 w-full max-w-5xl flex-col justify-center gap-4 pb-[6vh]">
-      <div className="shrink-0">
-        <p className="text-xs font-semibold text-[#2fd37a]">Stage analysis · after your speaking</p>
-        <h2 className="mt-1 text-2xl font-extrabold text-[#f4f1f0] sm:text-3xl">
-          {stageTitle} · {totalMinutes} minutes
-        </h2>
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+        <div>
+          <p className="text-xs font-semibold text-[#2fd37a]">
+            Stage analysis · after your speaking
+          </p>
+          <h2 className="mt-1 text-2xl font-extrabold text-[#f4f1f0] sm:text-3xl">
+            {stageTitle} · {totalMinutes} minutes
+          </h2>
+        </div>
+        {report && (
+          <span className="rounded-[10px] border border-[#2b2728] bg-[#1b1819] px-3 py-1 font-mono text-[11px] font-semibold text-[#a8a2a3]">
+            {report.source === "tutor" ? "Live AI tutor" : "basic check - AI tutor off"}
+          </span>
+        )}
       </div>
 
       <div className="grid shrink-0 items-start gap-4 lg:grid-cols-[1.35fr_1fr]">

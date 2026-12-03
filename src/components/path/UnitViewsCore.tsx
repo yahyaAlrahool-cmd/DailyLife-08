@@ -13,8 +13,20 @@ import { getAiQuotaSnapshot, requestSpeakingFeedback } from "@/services/tutor";
 import type { AiQuotaState, StageUnit, TapWordEntry } from "@/services/learningPath.schemas";
 import { MediaPlayer } from "@/components/listening/MediaPlayer";
 import { WhiteboardDeck } from "./WhiteboardDeck";
+import { localSimpleStore } from "@/lib/simple/store/local";
+import {
+  resolvePracticeFeedback,
+  type PracticeFeedbackResolution,
+} from "@/lib/simple/practice-feedback";
+import { PracticeFeedbackPanel } from "@/components/simple/stage/PracticeFeedbackPanel";
 
 type UnitDoneFn = (scorePct?: number) => void;
+
+interface PathPracticeAttempt {
+  userAnswer: string;
+  isCorrect: boolean;
+  feedback: PracticeFeedbackResolution;
+}
 
 /* ---------------- 1. Grammar Unit ---------------- */
 
@@ -31,70 +43,149 @@ export function GrammarUnitView({
   currentUnitText?: string;
   onComplete: UnitDoneFn;
 }) {
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [submitted, setSubmitted] = useState(false);
+  const [quizIdx, setQuizIdx] = useState(0);
+  const [attemptsById, setAttemptsById] = useState<Record<string, PathPracticeAttempt>>({});
   if (unit.payload.kind !== "grammar_rule") return null;
   const payload = unit.payload;
 
-  const correctCount = payload.quizItems.filter((q) => answers[q.id] === q.correctAnswer).length;
-  const scorePct = Math.round((correctCount / payload.quizItems.length) * 100);
+  const totalQuestions = payload.quizItems.length;
+  const safeIdx = Math.max(0, Math.min(Math.max(0, totalQuestions - 1), quizIdx));
+  const currentQ = payload.quizItems[safeIdx];
+  const currentAttempt = currentQ ? attemptsById[currentQ.id] : undefined;
+
+  const correctCount = payload.quizItems.filter((q) => attemptsById[q.id]?.isCorrect).length;
+  const answeredCount = Object.keys(attemptsById).length;
+  const scorePct = totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 100;
+
+  function handleSelectOption(opt: string) {
+    if (!currentQ || attemptsById[currentQ.id]) return;
+    const isCorrect = opt === currentQ.correctAnswer;
+    const feedback = resolvePracticeFeedback({
+      source: "path_grammar",
+      itemId: currentQ.id,
+      prompt: currentQ.prompt,
+      isCorrect,
+      userAnswer: opt,
+      correctAnswer: currentQ.correctAnswer,
+      moduleWhyRight: currentQ.explanation,
+      moduleWhyWrong: null,
+      isFirstAttempt: true,
+    });
+    setAttemptsById((cur) => ({
+      ...cur,
+      [currentQ.id]: { userAnswer: opt, isCorrect, feedback },
+    }));
+    if (!isCorrect) {
+      void localSimpleStore.recordMistake({
+        kind: "grammar",
+        prompt: currentQ.prompt,
+        userAnswer: opt,
+        correctAnswer: currentQ.correctAnswer,
+        whyWrong: feedback.hasModuleWhyWrong ? feedback.whyWrong : null,
+        whyRight: feedback.hasModuleWhyRight ? feedback.whyRight : null,
+        ruleId: null,
+        wordId: null,
+        stageId: unit.stageId,
+        sourceLabel: `Path Grammar · ${payload.grammarTopic}`,
+      });
+    }
+  }
 
   return (
     <div className="space-y-6">
-      <WhiteboardDeck
-        cards={payload.boardCards}
-        showArabicHints={showArabicHints}
-        stageCode={stageCode ?? unit.stageId}
-        currentUnitText={currentUnitText ?? payload.grammarTopic}
-      />
+      <div id="unit-rule-board">
+        <WhiteboardDeck
+          cards={payload.boardCards}
+          showArabicHints={showArabicHints}
+          stageCode={stageCode ?? unit.stageId}
+          currentUnitText={currentUnitText ?? payload.grammarTopic}
+        />
+      </div>
 
       <section className="surface-card space-y-4 p-5">
-        <p className="eyebrow">Prepared Grammar Quiz (0 AI calls)</p>
-        <h3 className="text-lg font-semibold">{payload.grammarTopic}</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="eyebrow">Prepared Grammar Quiz (0 AI calls)</p>
+            <h3 className="text-lg font-semibold">{payload.grammarTopic}</h3>
+          </div>
+          {totalQuestions > 0 && (
+            <span className="text-xs font-semibold tabular-nums text-muted-foreground">
+              Question {safeIdx + 1} of {totalQuestions} · {answeredCount}/{totalQuestions} answered
+            </span>
+          )}
+        </div>
 
-        <div className="space-y-5">
-          {payload.quizItems.map((q, idx) => (
-            <div key={q.id} className="space-y-2 border-t pt-4">
-              <p className="font-medium">
-                {idx + 1}. {q.prompt}
-              </p>
-              <div className="grid gap-2">
-                {q.options.map((opt) => (
+        {currentQ && (
+          <div className="space-y-3 border-t pt-4">
+            <p className="font-medium">
+              {safeIdx + 1}. {currentQ.prompt}
+            </p>
+            <div className="grid gap-2">
+              {currentQ.options.map((opt) => {
+                const isRightOpt = opt === currentQ.correctAnswer;
+                const isPicked = currentAttempt?.userAnswer === opt;
+                const showRight = Boolean(currentAttempt) && isRightOpt;
+                const showWrong = Boolean(currentAttempt) && isPicked && !isRightOpt;
+                return (
                   <Button
                     key={opt}
                     variant="unstyled"
                     size="content"
-                    onClick={() => setAnswers((cur) => ({ ...cur, [q.id]: opt }))}
+                    disabled={Boolean(currentAttempt)}
+                    onClick={() => handleSelectOption(opt)}
                     className={`min-h-10 justify-start rounded-md border px-3 py-2 text-left text-sm ${
-                      answers[q.id] === opt
-                        ? "border-primary bg-primary-soft font-semibold"
-                        : "hover:bg-surface"
+                      showRight
+                        ? "border-emerald-500 bg-emerald-500/15 font-semibold text-emerald-700 dark:text-emerald-300"
+                        : showWrong
+                          ? "border-red-500 bg-red-500/15 font-semibold text-red-700 dark:text-red-300"
+                          : "hover:bg-surface"
                     }`}
                   >
                     {opt}
                   </Button>
-                ))}
-              </div>
-              {submitted && (
-                <p className="text-xs text-muted-foreground">
-                  {answers[q.id] === q.correctAnswer ? "Correct: " : "Answer: "}
-                  {q.explanation}
-                </p>
-              )}
+                );
+              })}
             </div>
-          ))}
-        </div>
 
-        <div className="flex flex-wrap items-center gap-3 pt-2">
+            <PracticeFeedbackPanel
+              variant="path"
+              status={
+                currentAttempt ? (currentAttempt.isCorrect ? "correct" : "wrong") : "idle"
+              }
+              userAnswer={currentAttempt?.userAnswer ?? null}
+              correctAnswer={currentQ.correctAnswer}
+              whyRight={currentAttempt?.feedback.whyRight ?? null}
+              whyWrong={currentAttempt?.feedback.whyWrong ?? null}
+              reviewLink={{ href: "#unit-rule-board", label: "Review the rule" }}
+              nextLabel={safeIdx < totalQuestions - 1 ? "Next" : "Finish practice"}
+              onNext={
+                currentAttempt
+                  ? () => {
+                      if (safeIdx < totalQuestions - 1) {
+                        setQuizIdx((i) => i + 1);
+                      } else {
+                        onComplete(scorePct);
+                      }
+                    }
+                  : null
+              }
+              showNextButton={Boolean(currentAttempt)}
+              idlePrompt="Choose an answer to see instant feedback."
+            />
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <Button
             variant="unstyled"
             size="content"
-            onClick={() => setSubmitted(true)}
+            disabled={safeIdx <= 0}
+            onClick={() => setQuizIdx((i) => Math.max(0, i - 1))}
             className="btn btn-secondary min-h-10 px-4 text-sm"
           >
-            Check answers
+            Previous
           </Button>
-          {submitted && (
+          {answeredCount === totalQuestions && (
             <Button
               variant="unstyled"
               size="content"
@@ -125,9 +216,9 @@ export function WordsUnitView({
   const [activeIdx, setActiveIdx] = useState(0);
   const [stepIdx, setStepIdx] = useState(0);
   const [spellInput, setSpellInput] = useState("");
-  const [spellFeedback, setSpellFeedback] = useState<string | null>(null);
+  const [spellAttempt, setSpellAttempt] = useState<PathPracticeAttempt | null>(null);
   const [spokenMatch, setSpokenMatch] = useState<string | null>(null);
-  const [testChoice, setTestChoice] = useState<string | null>(null);
+  const [testAttempt, setTestAttempt] = useState<PathPracticeAttempt | null>(null);
   const [limitNotice, setLimitNotice] = useState<string | null>(null);
   const speech = useSpeechRecognition("en-US");
   if (unit.payload.kind !== "personal_words") return null;
@@ -225,8 +316,8 @@ export function WordsUnitView({
                       setActiveIdx(idx);
                       setStepIdx(0);
                       setSpellInput("");
-                      setSpellFeedback(null);
-                      setTestChoice(null);
+                      setSpellAttempt(null);
+                      setTestAttempt(null);
                     }}
                     className={`min-h-9 rounded-md border px-3 text-xs font-semibold ${
                       idx === activeIdx ? "border-primary bg-primary-soft" : ""
@@ -256,7 +347,7 @@ export function WordsUnitView({
           </div>
 
           {currentStep === "listen" && (
-            <div className="space-y-3 border-t pt-4">
+            <div id="unit-word-definition" className="space-y-3 border-t pt-4">
               <p className="text-sm">{activeWord.definition}</p>
               {showArabicHints && activeWord.arabicHint && (
                 <p dir="rtl" lang="ar" className="text-sm text-muted-foreground">
@@ -283,6 +374,7 @@ export function WordsUnitView({
               <div className="flex gap-2">
                 <input
                   type="text"
+                  disabled={Boolean(spellAttempt)}
                   value={spellInput}
                   onChange={(e) => setSpellInput(e.target.value)}
                   placeholder="Type the word..."
@@ -292,19 +384,56 @@ export function WordsUnitView({
                 <Button
                   variant="unstyled"
                   size="content"
-                  onClick={() =>
-                    setSpellFeedback(
-                      spellInput.trim().toLowerCase() === activeWord.word.toLowerCase()
-                        ? "Exact spelling!"
-                        : `Target spelling: ${activeWord.word}`,
-                    )
-                  }
+                  disabled={Boolean(spellAttempt) || !spellInput.trim()}
+                  onClick={() => {
+                    if (spellAttempt) return;
+                    const trimmed = spellInput.trim() || "(empty)";
+                    const isCorrect = trimmed.toLowerCase() === activeWord.word.toLowerCase();
+                    const feedback = resolvePracticeFeedback({
+                      source: "path_word_spell",
+                      itemId: `spell-${activeWord.id}`,
+                      prompt: `Spell: ${activeWord.definition}`,
+                      isCorrect,
+                      userAnswer: trimmed,
+                      correctAnswer: activeWord.word,
+                      moduleWhyRight: activeWord.definition,
+                      moduleWhyWrong: null,
+                      isFirstAttempt: true,
+                    });
+                    setSpellAttempt({ userAnswer: trimmed, isCorrect, feedback });
+                    if (!isCorrect) {
+                      void localSimpleStore.recordMistake({
+                        kind: "word",
+                        prompt: `Spell: ${activeWord.definition}`,
+                        userAnswer: trimmed,
+                        correctAnswer: activeWord.word,
+                        whyWrong: feedback.hasModuleWhyWrong ? feedback.whyWrong : null,
+                        whyRight: feedback.hasModuleWhyRight ? feedback.whyRight : null,
+                        ruleId: null,
+                        wordId: activeWord.id,
+                        stageId: unit.stageId,
+                        sourceLabel: `Path Words · Spelling (${activeWord.word})`,
+                      });
+                    }
+                  }}
                   className="btn btn-secondary min-h-11 px-4"
                 >
                   Check
                 </Button>
               </div>
-              {spellFeedback && <p className="text-sm font-medium">{spellFeedback}</p>}
+              <PracticeFeedbackPanel
+                variant="path"
+                status={spellAttempt ? (spellAttempt.isCorrect ? "correct" : "wrong") : "idle"}
+                userAnswer={spellAttempt?.userAnswer ?? null}
+                correctAnswer={activeWord.word}
+                whyRight={spellAttempt?.feedback.whyRight ?? null}
+                whyWrong={spellAttempt?.feedback.whyWrong ?? null}
+                reviewLink={{ to: "/words", label: "Review the rule" }}
+                nextLabel="Next step"
+                onNext={spellAttempt ? () => setStepIdx((s) => Math.min(4, s + 1)) : null}
+                showNextButton={Boolean(spellAttempt)}
+                idlePrompt="Type the spelling and press Check."
+              />
             </div>
           )}
 
@@ -381,27 +510,75 @@ export function WordsUnitView({
                   activeWord.definition,
                   "A musical instrument with strings.",
                   "To sleep late on weekends.",
-                ].map((opt) => (
-                  <Button
-                    key={opt}
-                    variant="unstyled"
-                    size="content"
-                    onClick={() => setTestChoice(opt)}
-                    className={`min-h-10 justify-start rounded-md border px-3 py-2 text-left text-sm ${
-                      testChoice === opt ? "border-primary bg-primary-soft font-semibold" : ""
-                    }`}
-                  >
-                    {opt}
-                  </Button>
-                ))}
+                ].map((opt) => {
+                  const isRightOpt = opt === activeWord.definition;
+                  const isPicked = testAttempt?.userAnswer === opt;
+                  const showRight = Boolean(testAttempt) && isRightOpt;
+                  const showWrong = Boolean(testAttempt) && isPicked && !isRightOpt;
+                  return (
+                    <Button
+                      key={opt}
+                      variant="unstyled"
+                      size="content"
+                      disabled={Boolean(testAttempt)}
+                      onClick={() => {
+                        if (testAttempt) return;
+                        const feedback = resolvePracticeFeedback({
+                          source: "path_word_test",
+                          itemId: `word-test-${activeWord.id}`,
+                          prompt: `Which definition matches "${activeWord.word}"?`,
+                          isCorrect: isRightOpt,
+                          userAnswer: opt,
+                          correctAnswer: activeWord.definition,
+                          moduleWhyRight: activeWord.definition,
+                          moduleWhyWrong: null,
+                          isFirstAttempt: true,
+                        });
+                        setTestAttempt({ userAnswer: opt, isCorrect: isRightOpt, feedback });
+                        if (!isRightOpt) {
+                          void localSimpleStore.recordMistake({
+                            kind: "word",
+                            prompt: `Which definition matches "${activeWord.word}"?`,
+                            userAnswer: opt,
+                            correctAnswer: activeWord.definition,
+                            whyWrong: feedback.hasModuleWhyWrong ? feedback.whyWrong : null,
+                            whyRight: feedback.hasModuleWhyRight ? feedback.whyRight : null,
+                            ruleId: null,
+                            wordId: activeWord.id,
+                            stageId: unit.stageId,
+                            sourceLabel: `Path Words · ${activeWord.word}`,
+                          });
+                        }
+                      }}
+                      className={`min-h-10 justify-start rounded-md border px-3 py-2 text-left text-sm ${
+                        showRight
+                          ? "border-emerald-500 bg-emerald-500/15 font-semibold text-emerald-700 dark:text-emerald-300"
+                          : showWrong
+                            ? "border-red-500 bg-red-500/15 font-semibold text-red-700 dark:text-red-300"
+                            : ""
+                      }`}
+                    >
+                      {opt}
+                    </Button>
+                  );
+                })}
               </div>
-              {testChoice && (
-                <p className="text-xs font-medium">
-                  {testChoice === activeWord.definition
-                    ? "Correct!"
-                    : "Try again — check the definition above."}
-                </p>
-              )}
+
+              <PracticeFeedbackPanel
+                variant="path"
+                status={testAttempt ? (testAttempt.isCorrect ? "correct" : "wrong") : "idle"}
+                userAnswer={testAttempt?.userAnswer ?? null}
+                correctAnswer={activeWord.definition}
+                whyRight={testAttempt?.feedback.whyRight ?? null}
+                whyWrong={testAttempt?.feedback.whyWrong ?? null}
+                reviewLink={{ to: "/words", label: "Review the rule" }}
+                nextLabel="Complete words unit"
+                onNext={
+                  testAttempt ? () => onComplete(testAttempt.isCorrect ? 100 : 0) : null
+                }
+                showNextButton={Boolean(testAttempt)}
+                idlePrompt="Choose a definition to check immediately."
+              />
             </div>
           )}
 
@@ -418,7 +595,7 @@ export function WordsUnitView({
             <Button
               variant="unstyled"
               size="content"
-              onClick={() => onComplete(100)}
+              onClick={() => onComplete(testAttempt ? (testAttempt.isCorrect ? 100 : 0) : 100)}
               className="btn btn-primary min-h-10 px-5 text-sm"
             >
               Save words & complete unit
@@ -442,7 +619,8 @@ export function ListeningUnitView({
   onComplete: UnitDoneFn;
 }) {
   const [pass, setPass] = useState<1 | 2>(1);
-  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [questionIdx, setQuestionIdx] = useState(0);
+  const [attemptsById, setAttemptsById] = useState<Record<string, PathPracticeAttempt>>({});
   const [activeTapWord, setActiveTapWord] = useState<TapWordEntry | null>(null);
   const [state, setState] = useState(() => getLearningPathState());
   const [notice, setNotice] = useState<string | null>(null);
@@ -481,13 +659,52 @@ export function ListeningUnitView({
     setNotice(null);
   }
 
-  const allAnswered = payload.comprehensionQuestions.every((q) => Boolean(answers[q.id]));
+  const totalQs = payload.comprehensionQuestions.length;
+  const safeQIdx = Math.max(0, Math.min(Math.max(0, totalQs - 1), questionIdx));
+  const currentQ = payload.comprehensionQuestions[safeQIdx];
+  const currentAttempt = currentQ ? attemptsById[currentQ.id] : undefined;
+  const answeredCount = Object.keys(attemptsById).length;
+  const allAnswered = answeredCount === totalQs;
   const correctCount = payload.comprehensionQuestions.filter(
-    (q) => answers[q.id] === q.correctAnswer,
+    (q) => attemptsById[q.id]?.isCorrect,
   ).length;
 
+  function handleSelectListeningAnswer(opt: string) {
+    if (!currentQ || attemptsById[currentQ.id]) return;
+    const isCorrect = opt === currentQ.correctAnswer;
+    const feedback = resolvePracticeFeedback({
+      source: "path_listening",
+      itemId: currentQ.id,
+      prompt: currentQ.prompt,
+      isCorrect,
+      userAnswer: opt,
+      correctAnswer: currentQ.correctAnswer,
+      moduleWhyRight: currentQ.explanation,
+      moduleWhyWrong: null,
+      isFirstAttempt: true,
+    });
+    setAttemptsById((cur) => ({
+      ...cur,
+      [currentQ.id]: { userAnswer: opt, isCorrect, feedback },
+    }));
+    if (!isCorrect) {
+      void localSimpleStore.recordMistake({
+        kind: "reading",
+        prompt: currentQ.prompt,
+        userAnswer: opt,
+        correctAnswer: currentQ.correctAnswer,
+        whyWrong: feedback.hasModuleWhyWrong ? feedback.whyWrong : null,
+        whyRight: feedback.hasModuleWhyRight ? feedback.whyRight : null,
+        ruleId: null,
+        wordId: null,
+        stageId: unit.stageId,
+        sourceLabel: `Path Listening · ${payload.storyTitle}`,
+      });
+    }
+  }
+
   return (
-    <div className="space-y-6">
+    <div id="unit-listening-player" className="space-y-6">
       <section className="surface-card space-y-4 p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -577,37 +794,81 @@ export function ListeningUnitView({
 
         {pass === 1 ? (
           <div className="space-y-4 border-t pt-4">
-            <p className="text-sm text-muted-foreground">
-              Listen without reading first, then answer the comprehension questions below.
-            </p>
-            {payload.comprehensionQuestions.map((q, i) => (
-              <div key={q.id} className="space-y-2 border-t pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm text-muted-foreground">
+                Listen without reading first, then answer the comprehension questions below.
+              </p>
+              {totalQs > 0 && (
+                <span className="text-xs font-semibold tabular-nums text-muted-foreground">
+                  Question {safeQIdx + 1} of {totalQs}
+                </span>
+              )}
+            </div>
+
+            {currentQ && (
+              <div className="space-y-2 border-t pt-3">
                 <p className="text-sm font-medium">
-                  {i + 1}. {q.prompt}
+                  {safeQIdx + 1}. {currentQ.prompt}
                 </p>
                 <div className="grid gap-1.5">
-                  {q.options.map((opt) => (
-                    <Button
-                      key={opt}
-                      variant="unstyled"
-                      size="content"
-                      onClick={() => setAnswers((cur) => ({ ...cur, [q.id]: opt }))}
-                      className={`min-h-10 justify-start rounded-md border px-3 py-2 text-left text-sm ${
-                        answers[q.id] === opt ? "border-primary bg-primary-soft font-semibold" : ""
-                      }`}
-                    >
-                      {opt}
-                    </Button>
-                  ))}
+                  {currentQ.options.map((opt) => {
+                    const isRightOpt = opt === currentQ.correctAnswer;
+                    const isPicked = currentAttempt?.userAnswer === opt;
+                    const showRight = Boolean(currentAttempt) && isRightOpt;
+                    const showWrong = Boolean(currentAttempt) && isPicked && !isRightOpt;
+                    return (
+                      <Button
+                        key={opt}
+                        variant="unstyled"
+                        size="content"
+                        disabled={Boolean(currentAttempt)}
+                        onClick={() => handleSelectListeningAnswer(opt)}
+                        className={`min-h-10 justify-start rounded-md border px-3 py-2 text-left text-sm ${
+                          showRight
+                            ? "border-emerald-500 bg-emerald-500/15 font-semibold text-emerald-700 dark:text-emerald-300"
+                            : showWrong
+                              ? "border-red-500 bg-red-500/15 font-semibold text-red-700 dark:text-red-300"
+                              : ""
+                        }`}
+                      >
+                        {opt}
+                      </Button>
+                    );
+                  })}
                 </div>
+
+                <PracticeFeedbackPanel
+                  variant="path"
+                  status={
+                    currentAttempt ? (currentAttempt.isCorrect ? "correct" : "wrong") : "idle"
+                  }
+                  userAnswer={currentAttempt?.userAnswer ?? null}
+                  correctAnswer={currentQ.correctAnswer}
+                  whyRight={currentAttempt?.feedback.whyRight ?? null}
+                  whyWrong={currentAttempt?.feedback.whyWrong ?? null}
+                  reviewLink={{ href: "#unit-listening-player", label: "Review the rule" }}
+                  nextLabel={safeQIdx < totalQs - 1 ? "Next" : "Unlock Pass 2 (Subtitles)"}
+                  onNext={
+                    currentAttempt
+                      ? () => {
+                          if (safeQIdx < totalQs - 1) {
+                            setQuestionIdx((i) => i + 1);
+                          } else {
+                            setPass(2);
+                          }
+                        }
+                      : null
+                  }
+                  showNextButton={Boolean(currentAttempt)}
+                  idlePrompt="Choose an answer to see instant feedback."
+                />
               </div>
-            ))}
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs tabular-nums text-muted-foreground">
-                Answered: {Object.keys(answers).length} / {payload.comprehensionQuestions.length}
-                {allAnswered
-                  ? ` · Score: ${correctCount}/${payload.comprehensionQuestions.length}`
-                  : ""}
+                Answered: {answeredCount} / {totalQs}
+                {allAnswered ? ` · Score: ${correctCount}/${totalQs}` : ""}
               </p>
               <Button
                 variant="unstyled"
@@ -1044,13 +1305,44 @@ export function ListeningFinalUnitView({
   unit: StageUnit;
   onComplete: UnitDoneFn;
 }) {
-  const [answer, setAnswer] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState<PathPracticeAttempt | null>(null);
   if (unit.payload.kind !== "listening_final") return null;
   const payload = unit.payload;
   const fullText = payload.segments.map((s) => s.text).join(" ");
 
+  function handleSelectFinalAnswer(opt: string) {
+    if (attempt) return;
+    const isCorrect = opt === payload.checkQuestion.correctAnswer;
+    const feedback = resolvePracticeFeedback({
+      source: "path_listening_final",
+      itemId: `final-${unit.id}`,
+      prompt: payload.checkQuestion.prompt,
+      isCorrect,
+      userAnswer: opt,
+      correctAnswer: payload.checkQuestion.correctAnswer,
+      moduleWhyRight: payload.checkQuestion.explanation,
+      moduleWhyWrong: null,
+      isFirstAttempt: true,
+    });
+    setAttempt({ userAnswer: opt, isCorrect, feedback });
+    if (!isCorrect) {
+      void localSimpleStore.recordMistake({
+        kind: "reading",
+        prompt: payload.checkQuestion.prompt,
+        userAnswer: opt,
+        correctAnswer: payload.checkQuestion.correctAnswer,
+        whyWrong: feedback.hasModuleWhyWrong ? feedback.whyWrong : null,
+        whyRight: feedback.hasModuleWhyRight ? feedback.whyRight : null,
+        ruleId: null,
+        wordId: null,
+        stageId: unit.stageId,
+        sourceLabel: `Path Final Listen · ${payload.storyTitle}`,
+      });
+    }
+  }
+
   return (
-    <section className="surface-card space-y-4 p-5">
+    <section id="unit-final-listening-audio" className="surface-card space-y-4 p-5">
       <p className="eyebrow">Final Listen · {payload.source}</p>
       <h3 className="text-lg font-semibold">{payload.storyTitle}</h3>
       <p className="text-sm text-muted-foreground">{payload.summaryPrompt}</p>
@@ -1064,38 +1356,48 @@ export function ListeningFinalUnitView({
         Play full story once more
       </Button>
 
-      <div className="space-y-2 border-t pt-4">
+      <div className="space-y-3 border-t pt-4">
         <p className="font-medium">{payload.checkQuestion.prompt}</p>
         <div className="grid gap-2">
-          {payload.checkQuestion.options.map((opt) => (
-            <Button
-              key={opt}
-              variant="unstyled"
-              size="content"
-              onClick={() => setAnswer(opt)}
-              className={`min-h-10 justify-start rounded-md border px-3 py-2 text-left text-sm ${
-                answer === opt ? "border-primary bg-primary-soft font-semibold" : ""
-              }`}
-            >
-              {opt}
-            </Button>
-          ))}
+          {payload.checkQuestion.options.map((opt) => {
+            const isRightOpt = opt === payload.checkQuestion.correctAnswer;
+            const isPicked = attempt?.userAnswer === opt;
+            const showRight = Boolean(attempt) && isRightOpt;
+            const showWrong = Boolean(attempt) && isPicked && !isRightOpt;
+            return (
+              <Button
+                key={opt}
+                variant="unstyled"
+                size="content"
+                disabled={Boolean(attempt)}
+                onClick={() => handleSelectFinalAnswer(opt)}
+                className={`min-h-10 justify-start rounded-md border px-3 py-2 text-left text-sm ${
+                  showRight
+                    ? "border-emerald-500 bg-emerald-500/15 font-semibold text-emerald-700 dark:text-emerald-300"
+                    : showWrong
+                      ? "border-red-500 bg-red-500/15 font-semibold text-red-700 dark:text-red-300"
+                      : ""
+                }`}
+              >
+                {opt}
+              </Button>
+            );
+          })}
         </div>
-        {answer && (
-          <p className="text-xs text-muted-foreground">{payload.checkQuestion.explanation}</p>
-        )}
-      </div>
 
-      <div className="flex justify-end">
-        <Button
-          variant="unstyled"
-          size="content"
-          disabled={!answer}
-          onClick={() => onComplete(answer === payload.checkQuestion.correctAnswer ? 100 : 75)}
-          className="btn btn-primary min-h-10 px-5 text-sm"
-        >
-          Complete final listen
-        </Button>
+        <PracticeFeedbackPanel
+          variant="path"
+          status={attempt ? (attempt.isCorrect ? "correct" : "wrong") : "idle"}
+          userAnswer={attempt?.userAnswer ?? null}
+          correctAnswer={payload.checkQuestion.correctAnswer}
+          whyRight={attempt?.feedback.whyRight ?? null}
+          whyWrong={attempt?.feedback.whyWrong ?? null}
+          reviewLink={{ href: "#unit-final-listening-audio", label: "Review the rule" }}
+          nextLabel="Complete final listen"
+          onNext={attempt ? () => onComplete(attempt.isCorrect ? 100 : 0) : null}
+          showNextButton={Boolean(attempt)}
+          idlePrompt="Choose an answer to see instant feedback."
+        />
       </div>
     </section>
   );

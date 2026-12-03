@@ -279,6 +279,27 @@ export const simpleProgressSchema = z.object({
 });
 export type SimpleProgress = z.infer<typeof simpleProgressSchema>;
 
+export const mistakeKindSchema = z.enum(["grammar", "word", "reading", "block", "typing"]);
+export type MistakeKind = z.infer<typeof mistakeKindSchema>;
+
+export const mistakeRecordSchema = z.object({
+  id: z.string().min(1),
+  kind: mistakeKindSchema,
+  prompt: z.string().min(1),
+  userAnswer: z.string().min(1),
+  correctAnswer: z.string().min(1),
+  whyWrong: z.string().nullable().default(null),
+  whyRight: z.string().nullable().default(null),
+  ruleId: z.number().int().nullable().default(null),
+  wordId: z.string().nullable().default(null),
+  stageId: z.string().nullable().default(null),
+  sourceLabel: z.string().min(1),
+  count: z.number().int().positive().default(1),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type MistakeRecord = z.infer<typeof mistakeRecordSchema>;
+
 export const simpleStoreSnapshotSchema = z.object({
   version: z.literal(2).default(2),
   settings: simpleSettingsSchema,
@@ -287,5 +308,6 @@ export const simpleStoreSnapshotSchema = z.object({
   stageStates: z.record(z.string(), stageSessionStateSchema).default({}),
   reports: z.array(stageReportRecordSchema).default([]),
   grammar: grammarProgressStateSchema,
+  mistakes: z.array(mistakeRecordSchema).default([]),
 });
 export type SimpleStoreSnapshot = z.infer<typeof simpleStoreSnapshotSchema>;

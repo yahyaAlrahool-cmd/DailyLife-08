@@ -36,11 +36,19 @@ import {
   createMyWordRecord,
   rateMyWordWithFsrs,
 } from "@/lib/simple/word-bank";
+import { getGrammarStageNode } from "@/lib/simple/grammar-path";
+import { useSimpleStoreActions } from "@/lib/simple/store/useSimpleStore";
+import {
+  resolvePracticeFeedback,
+  type PracticeFeedbackResolution,
+} from "@/lib/simple/practice-feedback";
 import { formatMmSs } from "@/lib/simple/session-timer";
 import { useRegisterSessionFooter } from "@/components/simple/SessionWorkspaceContext";
 import { StageColumns } from "@/components/simple/stage/StageColumns";
 import { FitText, type FitParagraph } from "@/components/simple/stage/FitText";
 import { ArabicText } from "@/components/simple/stage/ArabicText";
+import { HelperDock } from "@/components/simple/stage/HelperDock";
+import { PracticeFeedbackPanel } from "@/components/simple/stage/PracticeFeedbackPanel";
 import {
   InlineTextTypist,
   LiveTypistAccuracyPill,
@@ -144,13 +152,17 @@ export function StageStep5ReadAndType({
   const [autoReplay10s, setAutoReplay10s] = useState(true);
   const [lenientPunctuation, setLenientPunctuation] = useState(true);
 
+  const { recordMistake } = useSimpleStoreActions();
   const [activeQuizWord, setActiveQuizWord] = useState<{
     word: string;
     sentence: string;
   } | null>(null);
-  const [quizWrongIndices, setQuizWrongIndices] = useState<number[]>([]);
-  const [quizSolved, setQuizSolved] = useState(false);
-  const [quizRevealed, setQuizRevealed] = useState(false);
+  const [quizAnswer, setQuizAnswer] = useState<{
+    chosenIdx: number;
+    isCorrect: boolean;
+    userAnswer: string;
+    feedback: PracticeFeedbackResolution;
+  } | null>(null);
 
   const [correctChars, setCorrectChars] = useState(0);
   const [totalKeystrokes, setTotalKeystrokes] = useState(0);
@@ -164,7 +176,6 @@ export function StageStep5ReadAndType({
   const resumeBufferRef = useRef(initialResume?.typingValue ?? "");
   const metricsBus = useMemo(() => createTypistMetricsBus(), []);
   const stuckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const quizAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const quizzedWordsRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
 
@@ -174,7 +185,6 @@ export function StageStep5ReadAndType({
       mountedRef.current = false;
       audioManager.stop();
       if (stuckTimerRef.current) clearTimeout(stuckTimerRef.current);
-      if (quizAdvanceTimerRef.current) clearTimeout(quizAdvanceTimerRef.current);
     };
   }, []);
 
@@ -328,6 +338,7 @@ export function StageStep5ReadAndType({
 
   const goToNextPromptOrSummary = () => {
     setActiveQuizWord(null);
+    setQuizAnswer(null);
     resumeBufferRef.current = "";
     setIsTypingMidPhrase(false);
     setShowHint(false);
@@ -355,9 +366,7 @@ export function StageStep5ReadAndType({
     if (matchedQuizWord && !activeQuizWord) {
       quizzedWordsRef.current.add(matchedQuizWord);
       setActiveQuizWord({ word: matchedQuizWord, sentence: completedText });
-      setQuizWrongIndices([]);
-      setQuizSolved(false);
-      setQuizRevealed(false);
+      setQuizAnswer(null);
       return;
     }
 
@@ -416,25 +425,44 @@ export function StageStep5ReadAndType({
   };
 
   const handleQuizChoice = (optIdx: number) => {
-    if (!quizQuestion || quizSolved || quizRevealed || !activeQuizWord) return;
-    if (optIdx === quizQuestion.correctIndex) {
-      setQuizSolved(true);
-      persistQuizRating(
-        quizQuestion.word,
-        activeQuizWord.sentence,
-        quizWrongIndices.length > 0 ? "Hard" : "Good",
-      );
-      if (quizAdvanceTimerRef.current) clearTimeout(quizAdvanceTimerRef.current);
-      quizAdvanceTimerRef.current = setTimeout(() => {
-        if (mountedRef.current) goToNextPromptOrSummary();
-      }, 500);
-    } else {
-      const nextWrong = [...quizWrongIndices, optIdx];
-      setQuizWrongIndices(nextWrong);
-      if (nextWrong.length >= 2) {
-        setQuizRevealed(true);
-        persistQuizRating(quizQuestion.word, activeQuizWord.sentence, "Again");
-      }
+    if (!quizQuestion || quizAnswer || !activeQuizWord) return;
+    const isCorrect = optIdx === quizQuestion.correctIndex;
+    const userAnswer = quizQuestion.options[optIdx] ?? "";
+    const correctAnswer = quizQuestion.options[quizQuestion.correctIndex] ?? quizQuestion.word;
+    const feedback = resolvePracticeFeedback({
+      source: "word_quiz",
+      itemId: `step5-${story.id}-${quizQuestion.word}`,
+      prompt: quizQuestion.prompt,
+      isCorrect,
+      userAnswer,
+      correctAnswer,
+      moduleWhyRight: quizQuestion.explanation,
+      moduleWhyWrong: quizQuestion.whyWrong,
+      isFirstAttempt: true,
+    });
+
+    setQuizAnswer({
+      chosenIdx: optIdx,
+      isCorrect,
+      userAnswer,
+      feedback,
+    });
+
+    persistQuizRating(quizQuestion.word, activeQuizWord.sentence, isCorrect ? "Good" : "Again");
+
+    if (!isCorrect) {
+      void recordMistake({
+        kind: "word",
+        prompt: quizQuestion.prompt,
+        userAnswer,
+        correctAnswer,
+        whyWrong: feedback.hasModuleWhyWrong ? feedback.whyWrong : null,
+        whyRight: feedback.hasModuleWhyRight ? feedback.whyRight : null,
+        ruleId: null,
+        wordId: quizQuestion.wordId,
+        stageId: story.id,
+        sourceLabel: `Stage ${story.partNumber} · Quick word quiz (${quizQuestion.word})`,
+      });
     }
   };
 
@@ -580,7 +608,7 @@ export function StageStep5ReadAndType({
                   }}
                   className={`inline rounded-md px-0.5 transition-colors hover:bg-[#2fd37a]/15 ${
                     selectedTapWord === tok.clean
-                      ? "border-b-2 border-[#2fd37a] text-[#2fd37a]"
+                      ? "bg-[#2fd37a]/15 text-[#2fd37a] underline decoration-[#2fd37a] decoration-2 underline-offset-4"
                       : ""
                   }`}
                 >
@@ -643,51 +671,36 @@ export function StageStep5ReadAndType({
             maxFontPx={56}
             paragraphs={readParagraphs}
             textKey={`5a-${story.id}-${activePageIndex}`}
+            lockSize={Boolean(selectedTapWord)}
           />
         </div>
 
-        <div className="dh-simple-card flex min-h-[56px] shrink-0 flex-wrap items-center gap-3 px-4 py-2.5">
-          {inspectedInfo ? (
-            <>
-              <span className="text-sm font-bold text-[#2fd37a]">{inspectedInfo.word}</span>
-              <span className="text-xs text-[#a8a2a3]">{inspectedInfo.pos}</span>
-              {inspectedInfo.ar && (
-                <ArabicText
-                  text={inspectedInfo.ar.text}
-                  source={inspectedInfo.ar.source}
-                  fontSizePx={18}
-                  muted={true}
-                />
-              )}
-              {inspectedInfo.example && (
-                <span className="text-xs text-[#a8a2a3]">· {inspectedInfo.example}</span>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  const rec = createMyWordRecord({
-                    word: inspectedInfo.word,
-                    pos: inspectedInfo.pos,
-                    meaningAr: inspectedInfo.ar?.text ?? null,
-                    examples: inspectedInfo.example ? [inspectedInfo.example] : [activePage.text],
-                    source: {
-                      stageId: story.id,
-                      part: story.partNumber,
-                      stepName: "Reading",
-                      sentenceText: activePage.text,
-                    },
-                  });
-                  void onUpsertWord(rec);
-                }}
-                className="ml-auto rounded-full bg-[#2fd37a]/15 px-3 py-1.5 text-xs font-semibold text-[#2fd37a] hover:bg-[#2fd37a]/25"
-              >
-                + Save word
-              </button>
-            </>
-          ) : (
-            <p className="text-xs text-[#a8a2a3]">Tap any word to hear it and see its meaning.</p>
-          )}
-        </div>
+        <TapWordBottomBar
+          inspectedInfo={inspectedInfo}
+          isSaved={
+            inspectedInfo
+              ? myWords.some((m) => m.word.toLowerCase() === inspectedInfo.word.toLowerCase())
+              : false
+          }
+          onListen={(w) => audioManager.speakText(w, audioSpeed)}
+          onAddToMyWords={() => {
+            if (!inspectedInfo) return;
+            const rec = createMyWordRecord({
+              word: inspectedInfo.word,
+              pos: inspectedInfo.pos,
+              meaningAr: inspectedInfo.ar?.text ?? null,
+              examples: inspectedInfo.example ? [inspectedInfo.example] : [activePage.text],
+              source: {
+                stageId: story.id,
+                part: story.partNumber,
+                stepName: "Reading",
+                sentenceText: activePage.text,
+              },
+            });
+            void onUpsertWord(rec);
+          }}
+          emptyPrompt="Tap any word to hear it and see its meaning below."
+        />
       </div>
     );
 
@@ -812,6 +825,8 @@ export function StageStep5ReadAndType({
         selectedTapWord={selectedTapWord}
         onSelectTapWord={setSelectedTapWord}
         inspectedInfo={inspectedInfo}
+        myWords={myWords}
+        onUpsertWord={onUpsertWord}
       />
     );
   }
@@ -990,19 +1005,21 @@ export function StageStep5ReadAndType({
               <p className="text-lg font-bold text-[#f4f1f0]">{quizQuestion.prompt}</p>
               <div className="grid gap-2.5 sm:grid-cols-2">
                 {quizQuestion.options.map((opt, idx) => {
-                  const isCorrect = idx === quizQuestion.correctIndex;
-                  const isWrongPicked = quizWrongIndices.includes(idx);
-                  const highlightGreen = (quizSolved || quizRevealed) && isCorrect;
+                  const isCorrectOpt = idx === quizQuestion.correctIndex;
+                  const isPicked = quizAnswer?.chosenIdx === idx;
+                  const highlightGreen = Boolean(quizAnswer) && isCorrectOpt;
+                  const highlightRed = Boolean(quizAnswer) && isPicked && !isCorrectOpt;
 
                   return (
                     <button
                       key={idx}
                       type="button"
+                      disabled={Boolean(quizAnswer)}
                       onClick={() => handleQuizChoice(idx)}
                       className={`dh-option-row flex items-center justify-between rounded-[14px] border text-left font-bold transition-colors ${
                         highlightGreen
                           ? "dh-correct-anim border-[#2fd37a] bg-[#2fd37a] text-[#072213]"
-                          : isWrongPicked
+                          : highlightRed
                             ? "dh-wrong-shake border-[#ff5d5d] bg-[#ff5d5d]/15 text-[#ff5d5d]"
                             : "border-[#2b2728] bg-[#0f0d0e] text-[#f4f1f0] hover:bg-[#231f21]"
                       }`}
@@ -1011,19 +1028,38 @@ export function StageStep5ReadAndType({
                         {idx + 1}. {opt}
                       </span>
                       {highlightGreen && <Check className="size-4" aria-hidden="true" />}
+                      {highlightRed && <X className="size-4" aria-hidden="true" />}
                     </button>
                   );
                 })}
               </div>
-              {quizRevealed && (
-                <button
-                  type="button"
-                  onClick={goToNextPromptOrSummary}
-                  className="dh-simple-btn dh-simple-btn-primary min-h-[44px] px-5 text-sm"
-                >
-                  Continue typing
-                </button>
-              )}
+
+              <PracticeFeedbackPanel
+                status={quizAnswer ? (quizAnswer.isCorrect ? "correct" : "wrong") : "idle"}
+                userAnswer={quizAnswer?.userAnswer ?? null}
+                correctAnswer={
+                  quizQuestion.options[quizQuestion.correctIndex] ?? quizQuestion.word
+                }
+                whyRight={quizAnswer?.feedback.whyRight ?? null}
+                whyWrong={quizAnswer?.feedback.whyWrong ?? null}
+                reviewLink={
+                  quizQuestion.wordId
+                    ? {
+                        to: "/words/my/$wordId",
+                        params: { wordId: quizQuestion.wordId },
+                        label: "Review the rule",
+                      }
+                    : {
+                        to: "/grammar/rule/$id",
+                        params: { id: String(getGrammarStageNode(story.grammarStageId).primaryRuleId) },
+                        label: "Review the rule",
+                      }
+                }
+                nextLabel="Next"
+                onNext={quizAnswer ? goToNextPromptOrSummary : null}
+                showNextButton={Boolean(quizAnswer)}
+                idlePrompt="Choose an option to check immediately."
+              />
             </div>
           ) : (
             <InlineTextTypist
@@ -1031,7 +1067,7 @@ export function StageStep5ReadAndType({
               initialBuffer={resumeBufferRef.current}
               lenientPunctuation={lenientPunctuation}
               active={mode === "typing_phrases" && !sessionPaused}
-              modalOpen={Boolean(activeQuizWord) || showFullStoryModal || showSettingsDrawer}
+              modalOpen={Boolean(activeQuizWord) || showFullStoryModal}
               autoAdvanceDelayMs={500}
               align="center"
               ariaLabel="Type directly on the sentence"
@@ -1045,10 +1081,14 @@ export function StageStep5ReadAndType({
             />
           )}
 
-          {showSettingsDrawer && (
-            <div className="dh-simple-card dh-fade-up grid w-full max-w-2xl gap-4 p-4 text-left sm:grid-cols-3">
+          <HelperDock
+            title="Listening settings"
+            open={showSettingsDrawer}
+            onOpenChange={setShowSettingsDrawer}
+          >
+            <div className="space-y-3 text-left">
               <div>
-                <p className="mb-2 text-xs font-semibold text-[#a8a2a3]">Speed</p>
+                <p className="mb-1.5 text-xs font-semibold text-[#a8a2a3]">Speed</p>
                 <div className="flex gap-2">
                   {([0.75, 1, 1.25] as const).map((r) => (
                     <button
@@ -1064,7 +1104,9 @@ export function StageStep5ReadAndType({
                 </div>
               </div>
               <div>
-                <p className="mb-2 text-xs font-semibold text-[#a8a2a3]">Auto replay when stuck</p>
+                <p className="mb-1.5 text-xs font-semibold text-[#a8a2a3]">
+                  Auto replay when stuck
+                </p>
                 <div className="flex gap-2">
                   <button
                     type="button"
@@ -1085,7 +1127,7 @@ export function StageStep5ReadAndType({
                 </div>
               </div>
               <div>
-                <p className="mb-2 text-xs font-semibold text-[#a8a2a3]">Case and punctuation</p>
+                <p className="mb-1.5 text-xs font-semibold text-[#a8a2a3]">Case and punctuation</p>
                 <button
                   type="button"
                   data-active={lenientPunctuation}
@@ -1096,7 +1138,7 @@ export function StageStep5ReadAndType({
                 </button>
               </div>
             </div>
-          )}
+          </HelperDock>
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
@@ -1214,6 +1256,81 @@ export function StageStep5ReadAndType({
   );
 }
 
+interface InspectedTapWordInfo {
+  word: string;
+  pos: string;
+  ar: { text: string; source: "verified" | "draft" } | null;
+  example: string | null;
+}
+
+function TapWordBottomBar({
+  inspectedInfo,
+  isSaved,
+  onListen,
+  onAddToMyWords,
+  emptyPrompt,
+}: {
+  inspectedInfo: InspectedTapWordInfo | null;
+  isSaved: boolean;
+  onListen: (word: string) => void;
+  onAddToMyWords: () => void;
+  emptyPrompt: string;
+}) {
+  return (
+    <div
+      data-testid="tap-word-bottom-bar"
+      className="dh-simple-card flex h-[64px] shrink-0 items-center justify-between gap-3 overflow-hidden px-4"
+    >
+      {inspectedInfo ? (
+        <>
+          <div className="flex min-w-0 items-center gap-3 overflow-hidden">
+            <span className="truncate text-sm font-bold text-[#2fd37a]">{inspectedInfo.word}</span>
+            <span className="shrink-0 text-xs text-[#a8a2a3]">{inspectedInfo.pos}</span>
+            {inspectedInfo.ar && (
+              <ArabicText
+                text={inspectedInfo.ar.text}
+                source={inspectedInfo.ar.source}
+                fontSizePx={18}
+                muted={true}
+              />
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onListen(inspectedInfo.word)}
+              className="dh-simple-btn dh-simple-btn-surface min-h-[40px] px-3 text-xs"
+            >
+              <Volume2 className="size-3.5 text-[#2fd37a]" aria-hidden="true" />
+              <span>Listen</span>
+            </button>
+            <button
+              type="button"
+              onClick={onAddToMyWords}
+              className={`dh-simple-btn min-h-[40px] px-3 text-xs ${
+                isSaved
+                  ? "border border-[#2fd37a]/40 bg-[#2fd37a]/15 text-[#2fd37a]"
+                  : "dh-simple-btn-primary"
+              }`}
+            >
+              {isSaved ? (
+                <>
+                  <Check className="size-3.5" aria-hidden="true" />
+                  <span>Saved in My Words</span>
+                </>
+              ) : (
+                <span>Add to My Words</span>
+              )}
+            </button>
+          </div>
+        </>
+      ) : (
+        <p className="truncate text-xs text-[#a8a2a3]">{emptyPrompt}</p>
+      )}
+    </div>
+  );
+}
+
 interface Step5ReadAlongViewProps {
   story: StoryPart;
   audioSpeed: 0.75 | 1 | 1.25;
@@ -1223,12 +1340,9 @@ interface Step5ReadAlongViewProps {
   newWordsSet: ReadonlySet<string>;
   selectedTapWord: string | null;
   onSelectTapWord: (word: string) => void;
-  inspectedInfo: {
-    word: string;
-    pos: string;
-    ar: { text: string; source: "verified" | "draft" } | null;
-    example: string | null;
-  } | null;
+  inspectedInfo: InspectedTapWordInfo | null;
+  myWords: readonly MyWordRecord[];
+  onUpsertWord: (word: MyWordRecord) => Promise<unknown>;
 }
 
 function ReadAlongElapsedBadge({ controller }: { controller: SubtitlePlayerController }) {
@@ -1250,6 +1364,8 @@ function Step5ReadAlongView({
   selectedTapWord,
   onSelectTapWord,
   inspectedInfo,
+  myWords,
+  onUpsertWord,
 }: Step5ReadAlongViewProps) {
   const player = useSubtitlePlayer({
     sentences: story.sentences,
@@ -1262,25 +1378,34 @@ function Step5ReadAlongView({
   });
 
   const isPlaying = player.status === "playing";
+  const paragraphGroups = useMemo(() => {
+    const indexed = story.sentences.map((s, sIdx) => ({ sentence: s, sIdx }));
+    if (indexed.length < 6) {
+      return [indexed];
+    }
+    const splitAt = Math.ceil(indexed.length / 2);
+    return [indexed.slice(0, splitAt), indexed.slice(splitAt)];
+  }, [story.sentences]);
+
   const readAlongParagraphs: FitParagraph[] = useMemo(
-    () => [
-      {
-        id: `read-along-${story.id}`,
-        text: story.sentences.map((s) => s.text).join(" "),
+    () =>
+      paragraphGroups.map((group, pIdx) => ({
+        id: `read-along-${story.id}-${pIdx}`,
+        text: group.map((item) => item.sentence.text).join(" "),
         render: () => (
           <p className="font-bold text-[#f4f1f0]">
-            {story.sentences.map((s, sIdx) => {
+            {group.map(({ sentence: s, sIdx }) => {
               const missed = missedSentences.includes(s.text);
               const isActive = isPlaying && sIdx === player.activeIndex;
               const tokens = tokenizeSentenceWords(s.text);
               return (
                 <span
                   key={sIdx}
-                  className={`mr-2 inline rounded-lg px-1 py-0.5 ${
+                  className={`mr-1.5 inline rounded-lg px-0.5 py-0.5 ${
                     isActive
                       ? "dh-subtitle-active text-[#f4f1f0]"
                       : missed
-                        ? "border-b-2 border-[#ff5d5d]"
+                        ? "underline decoration-[#ff5d5d] decoration-2 underline-offset-4"
                         : ""
                   }`}
                 >
@@ -1299,9 +1424,9 @@ function Step5ReadAlongView({
                         }}
                         className={`inline rounded px-0.5 transition-colors hover:bg-[#231f21] ${
                           selectedTapWord === tok.clean
-                            ? "bg-[#2fd37a]/20 text-[#2fd37a]"
+                            ? "bg-[#2fd37a]/20 text-[#2fd37a] underline decoration-[#2fd37a] decoration-2 underline-offset-4"
                             : isNewWord
-                              ? "border-b-2 border-[#2fd37a]"
+                              ? "underline decoration-[#2fd37a]/70 decoration-2 underline-offset-4"
                               : ""
                         }`}
                       >
@@ -1314,11 +1439,10 @@ function Step5ReadAlongView({
             })}
           </p>
         ),
-      },
-    ],
+      })),
     [
+      paragraphGroups,
       story.id,
-      story.sentences,
       missedSentences,
       newWordsSet,
       selectedTapWord,
@@ -1329,12 +1453,43 @@ function Step5ReadAlongView({
     ],
   );
 
-  const readAlongMain = (
-    <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-        <span className="inline-flex items-center rounded-full border border-[#2b2728] bg-[#1b1819] px-3.5 py-1.5 text-xs font-semibold text-[#2fd37a]">
-          Step C · Read along
-        </span>
+  const isSelectedSaved = inspectedInfo
+    ? myWords.some((m) => m.word.toLowerCase() === inspectedInfo.word.toLowerCase())
+    : false;
+
+  const matchedSentenceForTap = inspectedInfo
+    ? story.sentences.find((s) =>
+        new RegExp(`\\b${inspectedInfo.word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(
+          s.text,
+        ),
+      )?.text
+    : undefined;
+
+  return (
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-6xl flex-col gap-3 overflow-hidden">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
+          {coverImageUrl && (
+            <img
+              src={coverImageUrl}
+              alt={story.title}
+              width={40}
+              height={40}
+              loading="lazy"
+              decoding="async"
+              className="size-10 shrink-0 rounded-[10px] border border-[#2b2728] object-cover"
+            />
+          )}
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="inline-flex items-center rounded-full border border-[#2b2728] bg-[#1b1819] px-3 py-1 text-xs font-semibold text-[#2fd37a]">
+              Step C · Read along
+            </span>
+            <span className="truncate text-sm font-bold text-[#f4f1f0]">
+              {story.title} · {story.level} Part {story.partNumber}
+            </span>
+          </div>
+        </div>
+
         <div className="flex items-center gap-2">
           <ReadAlongElapsedBadge controller={player.controller} />
           <button
@@ -1362,71 +1517,42 @@ function Step5ReadAlongView({
         </p>
       )}
 
-      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden py-1">
+      <div className="dh-simple-card flex min-h-0 flex-1 flex-col overflow-hidden p-5 sm:px-8 sm:py-6">
         <FitText
           minFontPx={24}
           maxFontPx={56}
+          maxWidthCh={false}
+          centerVertically={false}
+          leadingClassName="leading-[1.68]"
           paragraphs={readAlongParagraphs}
           textKey={`5c-${story.id}-${missedSentences.length}`}
+          lockSize={Boolean(selectedTapWord)}
         />
-
-        <div className="dh-simple-card flex min-h-[52px] shrink-0 flex-wrap items-center gap-3 px-4 py-2">
-          {inspectedInfo ? (
-            <>
-              <span className="text-sm font-bold text-[#2fd37a]">{inspectedInfo.word}</span>
-              <span className="text-xs text-[#a8a2a3]">{inspectedInfo.pos}</span>
-              {inspectedInfo.ar && (
-                <ArabicText
-                  text={inspectedInfo.ar.text}
-                  source={inspectedInfo.ar.source}
-                  fontSizePx={18}
-                  muted={true}
-                />
-              )}
-            </>
-          ) : (
-            <p className="text-xs text-[#a8a2a3]">
-              Tap any word to hear the sentence and check its meaning. Green underline shows new
-              words.
-            </p>
-          )}
-        </div>
       </div>
+
+      <TapWordBottomBar
+        inspectedInfo={inspectedInfo}
+        isSaved={isSelectedSaved}
+        onListen={(w) => audioManager.speakText(w, audioSpeed)}
+        onAddToMyWords={() => {
+          if (!inspectedInfo) return;
+          const contextSentence = matchedSentenceForTap ?? story.sentences[0]?.text ?? story.title;
+          const rec = createMyWordRecord({
+            word: inspectedInfo.word,
+            pos: inspectedInfo.pos,
+            meaningAr: inspectedInfo.ar?.text ?? null,
+            examples: inspectedInfo.example ? [inspectedInfo.example] : [contextSentence],
+            source: {
+              stageId: story.id,
+              part: story.partNumber,
+              stepName: "Read along",
+              sentenceText: contextSentence,
+            },
+          });
+          void onUpsertWord(rec);
+        }}
+        emptyPrompt="Tap any word to hear the sentence and see its meaning below. Green underline marks new words."
+      />
     </div>
   );
-
-  const readAlongCover = (
-    <div className="relative flex min-h-[160px] w-full flex-col justify-between overflow-hidden rounded-[24px] border border-[#2b2728] bg-[#164a41] p-5 lg:h-[clamp(300px,54vh,480px)] lg:p-6">
-      {coverImageUrl ? (
-        <>
-          <img
-            src={coverImageUrl}
-            alt={story.title}
-            width={640}
-            height={480}
-            loading="lazy"
-            decoding="async"
-            className="dh-img-fade absolute inset-0 h-full w-full object-cover"
-          />
-          <div
-            aria-hidden="true"
-            className="absolute inset-0"
-            style={{
-              background: "linear-gradient(180deg, rgba(15, 13, 14, 0.16), rgba(15, 13, 14, 0.88))",
-            }}
-          />
-        </>
-      ) : null}
-      <div className="relative z-10 mt-auto space-y-1 pt-4">
-        <span className="text-xs font-bold uppercase tracking-wider text-[#2fd37a]">
-          {story.level} · Part {story.partNumber}
-        </span>
-        <p className="text-xl font-extrabold leading-tight text-[#f4f1f0] lg:text-2xl">
-          {story.title}
-        </p>
-      </div>
-    </div>
-  );
-
-  return <StageColumns layout="cover-left" main={readAlongMain} side={readAlongCover} />;
 }

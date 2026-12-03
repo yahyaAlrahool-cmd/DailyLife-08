@@ -19,8 +19,20 @@ import {
 } from "@/services/tutor";
 import type { TutorWritingCorrectionResponse } from "@/services/tutor.schemas";
 import type { AiQuotaState, StageUnit, TapWordEntry } from "@/services/learningPath.schemas";
+import { localSimpleStore } from "@/lib/simple/store/local";
+import {
+  resolvePracticeFeedback,
+  type PracticeFeedbackResolution,
+} from "@/lib/simple/practice-feedback";
+import { PracticeFeedbackPanel } from "@/components/simple/stage/PracticeFeedbackPanel";
 
 type UnitDoneFn = (scorePct?: number) => void;
+
+interface PathPracticeAttempt {
+  userAnswer: string;
+  isCorrect: boolean;
+  feedback: PracticeFeedbackResolution;
+}
 
 /* ---------------- 6. Blocks Unit (3 drill levels) ---------------- */
 
@@ -36,6 +48,9 @@ export function BlocksUnitView({
   const [blockIdx, setBlockIdx] = useState(0);
   const [levelIdx, setLevelIdx] = useState(0);
   const [orderedTokens, setOrderedTokens] = useState<string[]>([]);
+  const [orderAttemptsByBlock, setOrderAttemptsByBlock] = useState<
+    Record<string, PathPracticeAttempt>
+  >({});
   const [slotWord, setSlotWord] = useState<string>("");
   const [freeText, setFreeText] = useState("");
   if (unit.payload.kind !== "blocks") return null;
@@ -47,12 +62,53 @@ export function BlocksUnitView({
   const scrambled = [...block.templateTokens].sort((a, b) => a.localeCompare(b));
   const targetStr = block.templateTokens.join(" ");
   const assembledStr = orderedTokens.join(" ");
-  const orderMatched = assembledStr === targetStr;
+  const orderAttempt = orderAttemptsByBlock[block.id];
 
   const currentLevel = payload.drillLevels[levelIdx] ?? "order_template";
 
+  function handleCheckOrder() {
+    if (!block || orderAttemptsByBlock[block.id] || orderedTokens.length === 0) return;
+    const isCorrect = assembledStr === targetStr;
+    const feedback = resolvePracticeFeedback({
+      source: "path_blocks",
+      itemId: block.id,
+      prompt: `Order words to build: ${block.frame}`,
+      isCorrect,
+      userAnswer: assembledStr,
+      correctAnswer: targetStr,
+      moduleWhyRight: block.exampleSentence,
+      moduleWhyWrong: null,
+      isFirstAttempt: true,
+    });
+    setOrderAttemptsByBlock((cur) => ({
+      ...cur,
+      [block.id]: { userAnswer: assembledStr, isCorrect, feedback },
+    }));
+    if (!isCorrect) {
+      void localSimpleStore.recordMistake({
+        kind: "block",
+        prompt: `Order words to build: ${block.frame}`,
+        userAnswer: assembledStr,
+        correctAnswer: targetStr,
+        whyWrong: feedback.hasModuleWhyWrong ? feedback.whyWrong : null,
+        whyRight: feedback.hasModuleWhyRight ? feedback.whyRight : null,
+        ruleId: null,
+        wordId: null,
+        stageId: unit.stageId,
+        sourceLabel: `Path Blocks · ${block.frame}`,
+      });
+    }
+  }
+
+  const blockScorePct = (() => {
+    const attempts = Object.values(orderAttemptsByBlock);
+    if (attempts.length === 0) return 100;
+    const right = attempts.filter((a) => a.isCorrect).length;
+    return Math.round((right / payload.blocks.length) * 100);
+  })();
+
   return (
-    <section className="surface-card space-y-5 p-5">
+    <section id="unit-block-frame" className="surface-card space-y-5 p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <p className="eyebrow">
@@ -118,6 +174,7 @@ export function BlocksUnitView({
                 key={`${tok}-${i}`}
                 variant="unstyled"
                 size="content"
+                disabled={Boolean(orderAttempt)}
                 onClick={() => setOrderedTokens((cur) => [...cur, tok])}
                 className="btn btn-secondary min-h-9 px-3 text-sm"
               >
@@ -127,17 +184,49 @@ export function BlocksUnitView({
             <Button
               variant="unstyled"
               size="content"
+              disabled={Boolean(orderAttempt)}
               onClick={() => setOrderedTokens([])}
               className="btn btn-ghost min-h-9 px-3 text-xs"
             >
               Clear
             </Button>
+            <Button
+              variant="unstyled"
+              size="content"
+              disabled={Boolean(orderAttempt) || orderedTokens.length === 0}
+              onClick={handleCheckOrder}
+              className="btn btn-primary min-h-9 px-4 text-xs"
+            >
+              Check order
+            </Button>
           </div>
-          {orderedTokens.length > 0 && (
-            <p className="text-xs font-medium">
-              {orderMatched ? "Correct word order!" : "Keep arranging tokens to match the example."}
-            </p>
-          )}
+
+          <PracticeFeedbackPanel
+            variant="path"
+            status={orderAttempt ? (orderAttempt.isCorrect ? "correct" : "wrong") : "idle"}
+            userAnswer={orderAttempt?.userAnswer ?? null}
+            correctAnswer={targetStr}
+            whyRight={orderAttempt?.feedback.whyRight ?? null}
+            whyWrong={orderAttempt?.feedback.whyWrong ?? null}
+            reviewLink={{ href: "#unit-block-frame", label: "Review the rule" }}
+            nextLabel={
+              blockIdx < payload.blocks.length - 1 ? "Next" : "Level 2: Fill with my words"
+            }
+            onNext={
+              orderAttempt
+                ? () => {
+                    if (blockIdx < payload.blocks.length - 1) {
+                      setBlockIdx((i) => i + 1);
+                      setOrderedTokens([]);
+                    } else {
+                      setLevelIdx((l) => Math.min(payload.drillLevels.length - 1, l + 1));
+                    }
+                  }
+                : null
+            }
+            showNextButton={Boolean(orderAttempt)}
+            idlePrompt="Arrange the tokens and press Check order."
+          />
         </div>
       )}
 
@@ -211,7 +300,7 @@ export function BlocksUnitView({
         <Button
           variant="unstyled"
           size="content"
-          onClick={() => onComplete(100)}
+          onClick={() => onComplete(blockScorePct)}
           className="btn btn-primary min-h-10 px-5 text-sm"
         >
           Complete blocks unit
@@ -233,14 +322,54 @@ export function ReadingUnitView({
   onComplete: UnitDoneFn;
 }) {
   const [selectedWord, setSelectedWord] = useState<TapWordEntry | null>(null);
-  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [questionIdx, setQuestionIdx] = useState(0);
+  const [attemptsById, setAttemptsById] = useState<Record<string, PathPracticeAttempt>>({});
   if (unit.payload.kind !== "reading") return null;
   const payload = unit.payload;
 
   const glossaryMap = new Map(payload.glossary.map((g) => [g.normalized, g]));
+  const totalQs = payload.comprehensionQuestions.length;
+  const safeQIdx = Math.max(0, Math.min(Math.max(0, totalQs - 1), questionIdx));
+  const currentQ = payload.comprehensionQuestions[safeQIdx];
+  const currentAttempt = currentQ ? attemptsById[currentQ.id] : undefined;
   const correctCount = payload.comprehensionQuestions.filter(
-    (q) => answers[q.id] === q.correctAnswer,
+    (q) => attemptsById[q.id]?.isCorrect,
   ).length;
+  const scorePct = totalQs > 0 ? Math.round((correctCount / totalQs) * 100) : 100;
+
+  function handleSelectReadingAnswer(opt: string) {
+    if (!currentQ || attemptsById[currentQ.id]) return;
+    const isCorrect = opt === currentQ.correctAnswer;
+    const feedback = resolvePracticeFeedback({
+      source: "path_reading",
+      itemId: currentQ.id,
+      prompt: currentQ.prompt,
+      isCorrect,
+      userAnswer: opt,
+      correctAnswer: currentQ.correctAnswer,
+      moduleWhyRight: currentQ.explanation,
+      moduleWhyWrong: null,
+      isFirstAttempt: true,
+    });
+    setAttemptsById((cur) => ({
+      ...cur,
+      [currentQ.id]: { userAnswer: opt, isCorrect, feedback },
+    }));
+    if (!isCorrect) {
+      void localSimpleStore.recordMistake({
+        kind: "reading",
+        prompt: currentQ.prompt,
+        userAnswer: opt,
+        correctAnswer: currentQ.correctAnswer,
+        whyWrong: feedback.hasModuleWhyWrong ? feedback.whyWrong : null,
+        whyRight: feedback.hasModuleWhyRight ? feedback.whyRight : null,
+        ruleId: null,
+        wordId: null,
+        stageId: unit.stageId,
+        sourceLabel: `Path Reading · ${payload.title}`,
+      });
+    }
+  }
 
   return (
     <section className="surface-card space-y-5 p-5">
@@ -255,7 +384,10 @@ export function ReadingUnitView({
         </p>
       </div>
 
-      <div className="flex flex-wrap gap-x-1.5 gap-y-1.5 rounded-lg border bg-surface/50 p-4 text-base leading-relaxed">
+      <div
+        id="unit-reading-text"
+        className="flex flex-wrap gap-x-1.5 gap-y-1.5 rounded-lg border bg-surface/50 p-4 text-base leading-relaxed"
+      >
         {payload.text.split(/\s+/).map((tok, i) => (
           <Button
             key={i}
@@ -306,38 +438,83 @@ export function ReadingUnitView({
         </div>
       )}
 
-      <div className="space-y-4 border-t pt-4">
-        {payload.comprehensionQuestions.map((q, i) => (
-          <div key={q.id} className="space-y-2">
+      {currentQ && (
+        <div className="space-y-3 border-t pt-4">
+          <div className="flex items-center justify-between gap-2">
             <p className="text-sm font-medium">
-              {i + 1}. {q.prompt}
+              {safeQIdx + 1}. {currentQ.prompt}
             </p>
-            <div className="grid gap-1.5">
-              {q.options.map((opt) => (
+            <span className="text-xs font-semibold tabular-nums text-muted-foreground">
+              {safeQIdx + 1} / {totalQs}
+            </span>
+          </div>
+          <div className="grid gap-1.5">
+            {currentQ.options.map((opt) => {
+              const isRightOpt = opt === currentQ.correctAnswer;
+              const isPicked = currentAttempt?.userAnswer === opt;
+              const showRight = Boolean(currentAttempt) && isRightOpt;
+              const showWrong = Boolean(currentAttempt) && isPicked && !isRightOpt;
+              return (
                 <Button
                   key={opt}
                   variant="unstyled"
                   size="content"
-                  onClick={() => setAnswers((cur) => ({ ...cur, [q.id]: opt }))}
+                  disabled={Boolean(currentAttempt)}
+                  onClick={() => handleSelectReadingAnswer(opt)}
                   className={`min-h-10 justify-start rounded-md border px-3 py-2 text-left text-sm ${
-                    answers[q.id] === opt ? "border-primary bg-primary-soft font-semibold" : ""
+                    showRight
+                      ? "border-emerald-500 bg-emerald-500/15 font-semibold text-emerald-700 dark:text-emerald-300"
+                      : showWrong
+                        ? "border-red-500 bg-red-500/15 font-semibold text-red-700 dark:text-red-300"
+                        : ""
                   }`}
                 >
                   {opt}
                 </Button>
-              ))}
-            </div>
+              );
+            })}
           </div>
-        ))}
-      </div>
 
-      <div className="flex justify-end border-t pt-4">
+          <PracticeFeedbackPanel
+            variant="path"
+            status={currentAttempt ? (currentAttempt.isCorrect ? "correct" : "wrong") : "idle"}
+            userAnswer={currentAttempt?.userAnswer ?? null}
+            correctAnswer={currentQ.correctAnswer}
+            whyRight={currentAttempt?.feedback.whyRight ?? null}
+            whyWrong={currentAttempt?.feedback.whyWrong ?? null}
+            reviewLink={{ href: "#unit-reading-text", label: "Review the rule" }}
+            nextLabel={safeQIdx < totalQs - 1 ? "Next" : "Finish reading"}
+            onNext={
+              currentAttempt
+                ? () => {
+                    if (safeQIdx < totalQs - 1) {
+                      setQuestionIdx((i) => i + 1);
+                    } else {
+                      onComplete(scorePct);
+                    }
+                  }
+                : null
+            }
+            showNextButton={Boolean(currentAttempt)}
+            idlePrompt="Choose an answer to see instant feedback."
+          />
+        </div>
+      )}
+
+      <div className="flex justify-between border-t pt-4">
         <Button
           variant="unstyled"
           size="content"
-          onClick={() =>
-            onComplete(Math.round((correctCount / payload.comprehensionQuestions.length) * 100))
-          }
+          disabled={safeQIdx <= 0}
+          onClick={() => setQuestionIdx((i) => Math.max(0, i - 1))}
+          className="btn btn-secondary min-h-10 px-4 text-sm"
+        >
+          Previous
+        </Button>
+        <Button
+          variant="unstyled"
+          size="content"
+          onClick={() => onComplete(scorePct)}
           className="btn btn-primary min-h-10 px-5 text-sm"
         >
           Complete reading unit

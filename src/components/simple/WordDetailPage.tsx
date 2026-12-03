@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { ArrowLeft, Check, Mic, RefreshCw, RotateCcw, Volume2 } from "lucide-react";
+import { ArrowLeft, Check, Mic, RefreshCw, RotateCcw, Volume2, X } from "lucide-react";
 import { useSimpleStore } from "@/lib/simple/store/useSimpleStore";
 import { audioManager } from "@/lib/simple/audio/audio-manager";
 import { resolveDisplayArabic } from "@/lib/simple/arabic";
@@ -14,16 +14,21 @@ import {
   formatWordSourceTag,
   rateMyWordWithFsrs,
 } from "@/lib/simple/word-bank";
+import {
+  resolvePracticeFeedback,
+  type PracticeFeedbackResolution,
+} from "@/lib/simple/practice-feedback";
 import { SimpleConfirmDialog } from "@/components/simple/SimpleConfirmDialog";
 import { ArabicText } from "@/components/simple/stage/ArabicText";
 import { TapTranslate } from "@/components/simple/stage/TapTranslate";
 import { InlineTextTypist } from "@/components/simple/stage/InlineTextTypist";
+import { PracticeFeedbackPanel } from "@/components/simple/stage/PracticeFeedbackPanel";
 import { UI_STRINGS, pickUi } from "@/content/simple/ui-strings";
 
 type DrillMode = "listen" | "say" | "type" | "quiz";
 
 export function WordDetailPage({ wordId }: { wordId: string }) {
-  const { myWords, settings, upsertWord } = useSimpleStore();
+  const { myWords, settings, upsertWord, recordMistake } = useSimpleStore();
   const lang = settings.uiLang;
   const record = myWords.find((w) => w.id === wordId);
 
@@ -32,7 +37,12 @@ export function WordDetailPage({ wordId }: { wordId: string }) {
   const [typeResetNonce, setTypeResetNonce] = useState(0);
   const [typeFocusSignal, setTypeFocusSignal] = useState(0);
   const [sayMatch, setSayMatch] = useState<number | null>(null);
-  const [quizChoice, setQuizChoice] = useState<number | null>(null);
+  const [quizAnswer, setQuizAnswer] = useState<{
+    chosenIdx: number;
+    isCorrect: boolean;
+    userAnswer: string;
+    feedback: PracticeFeedbackResolution;
+  } | null>(null);
   const [confirmRestartOpen, setConfirmRestartOpen] = useState(false);
   const [nextReviewLabel, setNextReviewLabel] = useState("soon");
 
@@ -123,7 +133,7 @@ export function WordDetailPage({ wordId }: { wordId: string }) {
     setTypeMatched(false);
     setTypeResetNonce((n) => n + 1);
     setSayMatch(null);
-    setQuizChoice(null);
+    setQuizAnswer(null);
     speech.setTranscript("");
   };
 
@@ -260,7 +270,7 @@ export function WordDetailPage({ wordId }: { wordId: string }) {
               dir={lang === "ar" ? "rtl" : "ltr"}
               onClick={() => {
                 speech.stop();
-                setQuizChoice(null);
+                setQuizAnswer(null);
                 setDrill("quiz");
               }}
               className={`dh-simple-btn min-h-[52px] px-5 text-sm ${
@@ -325,31 +335,78 @@ export function WordDetailPage({ wordId }: { wordId: string }) {
               <div className="grid gap-2.5 sm:grid-cols-2">
                 {quiz.options.map((opt, idx) => {
                   const right = idx === quiz.correctIndex;
-                  const picked = quizChoice === idx;
+                  const picked = quizAnswer?.chosenIdx === idx;
+                  const showRight = Boolean(quizAnswer) && right;
+                  const showWrong = Boolean(quizAnswer) && picked && !right;
                   return (
                     <button
                       key={idx}
                       type="button"
+                      disabled={Boolean(quizAnswer)}
                       onClick={() => {
-                        setQuizChoice(idx);
+                        if (quizAnswer) return;
+                        const correctAnswer = quiz.options[quiz.correctIndex] ?? record.word;
+                        const feedback = resolvePracticeFeedback({
+                          source: "word_detail",
+                          itemId: `word-detail-${record.id}`,
+                          prompt: quiz.prompt,
+                          isCorrect: right,
+                          userAnswer: opt,
+                          correctAnswer,
+                          moduleWhyRight: quiz.explanation,
+                          moduleWhyWrong: quiz.whyWrong,
+                          isFirstAttempt: true,
+                        });
+                        setQuizAnswer({
+                          chosenIdx: idx,
+                          isCorrect: right,
+                          userAnswer: opt,
+                          feedback,
+                        });
                         void upsertWord(rateMyWordWithFsrs(record, right ? "Good" : "Again"));
+                        if (!right) {
+                          void recordMistake({
+                            kind: "word",
+                            prompt: quiz.prompt,
+                            userAnswer: opt,
+                            correctAnswer,
+                            whyWrong: feedback.hasModuleWhyWrong ? feedback.whyWrong : null,
+                            whyRight: feedback.hasModuleWhyRight ? feedback.whyRight : null,
+                            ruleId: null,
+                            wordId: record.id,
+                            stageId: record.source.stageId,
+                            sourceLabel: `Word drill · ${record.word}`,
+                          });
+                        }
                       }}
                       className={`flex min-h-[48px] items-center justify-between rounded-[12px] border px-3.5 text-left text-sm font-semibold ${
-                        quizChoice !== null && right
+                        showRight
                           ? "dh-correct-anim border-[#2fd37a] bg-[#2fd37a] text-[#072213]"
-                          : picked && !right
+                          : showWrong
                             ? "dh-wrong-shake border-[#ff5d5d] bg-[#ff5d5d]/15 text-[#ff5d5d]"
                             : "border-[#2b2728] bg-[#0f0d0e] text-[#f4f1f0]"
                       }`}
                     >
                       <span>{opt}</span>
-                      {quizChoice !== null && right && (
-                        <Check className="size-4" aria-hidden="true" />
-                      )}
+                      {showRight && <Check className="size-4" aria-hidden="true" />}
+                      {showWrong && <X className="size-4" aria-hidden="true" />}
                     </button>
                   );
                 })}
               </div>
+
+              <PracticeFeedbackPanel
+                status={quizAnswer ? (quizAnswer.isCorrect ? "correct" : "wrong") : "idle"}
+                userAnswer={quizAnswer?.userAnswer ?? null}
+                correctAnswer={quiz.options[quiz.correctIndex] ?? record.word}
+                whyRight={quizAnswer?.feedback.whyRight ?? null}
+                whyWrong={quizAnswer?.feedback.whyWrong ?? null}
+                reviewLink={{ to: "/words", label: "Review the rule" }}
+                nextLabel="Next"
+                onNext={quizAnswer ? () => setQuizAnswer(null) : null}
+                showNextButton={Boolean(quizAnswer)}
+                idlePrompt="Choose an option to check immediately."
+              />
             </div>
           )}
         </div>

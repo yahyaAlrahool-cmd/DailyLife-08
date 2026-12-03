@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import type { StorySentence } from "@/lib/simple/schemas";
 import { audioManager } from "@/lib/simple/audio/audio-manager";
 import { resolveMediaUrl } from "@/lib/simple/media-and-mock";
+import { logPerfEvent } from "@/lib/simple/perf-logger";
 import {
   PAUSE_BETWEEN_SENTENCES_MS,
   estimateSentenceDurationMs,
@@ -649,6 +650,7 @@ export class SubtitlePlayerController {
 
   private activateSilentFallback(reason: string, idx: number, token: number): void {
     if (this.destroyed || token !== this.runToken || this.status !== "playing") return;
+    logPerfEvent("subtitle:fallback", `${reason} @ sentence ${idx + 1}`);
     const firstActivation = !this.audioUnavailable;
     this.usingSilentFallback = true;
     this.audioUnavailable = true;
@@ -745,7 +747,11 @@ export class SubtitlePlayerController {
       return;
     }
 
-    this.cancelSpeech();
+    if (this.hasPendingUtterance || synth.speaking || synth.pending) {
+      this.cancelSpeech();
+    } else {
+      this.clearSpeechTimers();
+    }
 
     const utterance = this.createUtterance(sentence.text);
     const preferredVoice = audioManager.getPreferredVoice();
@@ -765,6 +771,7 @@ export class SubtitlePlayerController {
     this.startWatchdogTimer = setTimeout(() => {
       if (this.destroyed || token !== this.runToken || this.status !== "playing") return;
       if (this.activeUtteranceStartMs !== null) return;
+      logPerfEvent("subtitle:watchdog", `onstart timeout @ sentence ${idx + 1}`, 850);
       this.hasPendingUtterance = false;
       try {
         synth.cancel();

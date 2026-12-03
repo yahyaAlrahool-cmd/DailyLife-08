@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { Check, Volume2 } from "lucide-react";
+import { Check, Trash2, Volume2, X } from "lucide-react";
 import { loadOxfordLevels, loadWords350 } from "@/lib/simple/data";
 import type {
   MyWordRecord,
@@ -14,6 +14,7 @@ import {
   useSimpleStoreActions,
   useSimpleStoreSelector,
 } from "@/lib/simple/store/useSimpleStore";
+import type { RecordMistakeInput } from "@/lib/simple/store/types";
 import { audioManager } from "@/lib/simple/audio/audio-manager";
 import { resolveDisplayArabic } from "@/lib/simple/arabic";
 import {
@@ -22,15 +23,21 @@ import {
   deriveWordStatus,
   rateMyWordWithFsrs,
 } from "@/lib/simple/word-bank";
+import {
+  MISSING_EXPLANATION_TEXT,
+  resolvePracticeFeedback,
+  type PracticeFeedbackResolution,
+} from "@/lib/simple/practice-feedback";
 import { SimpleConfirmDialog } from "@/components/simple/SimpleConfirmDialog";
 import { StageRoot } from "@/components/simple/stage/StageRoot";
 import { StageHeader } from "@/components/simple/stage/StageHeader";
 import { StageBody } from "@/components/simple/stage/StageBody";
 import { StageFooter } from "@/components/simple/stage/StageFooter";
 import { ArabicText } from "@/components/simple/stage/ArabicText";
+import { PracticeFeedbackPanel } from "@/components/simple/stage/PracticeFeedbackPanel";
 import { UI_STRINGS, pickUi } from "@/content/simple/ui-strings";
 
-type WordsTab = "my_words" | "list_350" | "oxford";
+type WordsTab = "my_words" | "list_350" | "oxford" | "mistakes";
 type StatusFilter = "All" | WordStatus;
 
 const PAGE_SIZE = 40;
@@ -43,15 +50,17 @@ const POS_SECTIONS: Array<{ key: Word350Pos; label: string }> = [
 ];
 
 export function WordsHubPage() {
-  const { myWords, settings, minutesByDay } = useSimpleStoreSelector(
+  const { myWords, mistakes, settings, minutesByDay } = useSimpleStoreSelector(
     (s) => ({
       myWords: s.myWords,
+      mistakes: s.mistakes,
       settings: s.settings,
       minutesByDay: s.progress.minutesByDay,
     }),
     shallowEqual,
   );
-  const { upsertWord, updateSettings } = useSimpleStoreActions();
+  const { upsertWord, updateSettings, recordMistake, removeMistake, clearMistakes } =
+    useSimpleStoreActions();
   const lang = settings.uiLang;
 
   const [tab, setTab] = useState<WordsTab>("my_words");
@@ -249,6 +258,12 @@ export function WordsHubPage() {
               oxford={oxford}
               myWords={myWords}
               showArabic={settings.showArabic}
+              isSavedWord={Boolean(existing)}
+              onRecordMistake={recordMistake}
+              onReviewLinkClick={() => {
+                audioManager.stop();
+                setQuizzing350(false);
+              }}
               onRate={async (rating) => {
                 await upsertWord(rateMyWordWithFsrs(record, rating));
                 if (safeIdx < todayNew350.length - 1) {
@@ -354,6 +369,12 @@ export function WordsHubPage() {
               oxford={oxford}
               myWords={myWords}
               showArabic={settings.showArabic}
+              isSavedWord={true}
+              onRecordMistake={recordMistake}
+              onReviewLinkClick={() => {
+                audioManager.stop();
+                setReviewingDue(false);
+              }}
               onRate={async (rating) => {
                 await upsertWord(rateMyWordWithFsrs(target, rating));
                 if (safeIdx < dueWords.length - 1) {
@@ -469,6 +490,18 @@ export function WordsHubPage() {
             className="dh-simple-pill min-h-[40px] px-4 text-xs"
           >
             {pickUi(UI_STRINGS.words.oxfordTab, lang)}
+          </button>
+          <button
+            type="button"
+            dir={lang === "ar" ? "rtl" : "ltr"}
+            data-active={tab === "mistakes"}
+            onClick={() => {
+              audioManager.stop();
+              setTab("mistakes");
+            }}
+            className="dh-simple-pill min-h-[40px] px-4 text-xs"
+          >
+            Mistakes ({mistakes.length})
           </button>
         </div>
       </header>
@@ -748,16 +781,125 @@ export function WordsHubPage() {
           )}
         </div>
       )}
+
+      {tab === "mistakes" && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-[#a8a2a3]">
+              Wrong answers from grammar, word, reading, and block practice are saved here
+              automatically.
+            </p>
+            {mistakes.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void clearMistakes()}
+                className="dh-simple-btn dh-simple-btn-surface min-h-[38px] px-3.5 text-xs"
+              >
+                <Trash2 className="size-3.5" aria-hidden="true" />
+                <span>Clear all</span>
+              </button>
+            )}
+          </div>
+
+          {mistakes.length === 0 ? (
+            <div className="dh-simple-card space-y-2 p-6 text-center">
+              <p className="text-base font-bold text-[#f4f1f0]">No saved mistakes yet</p>
+              <p className="text-xs text-[#a8a2a3]">
+                Any wrong practice answer is recorded here with the correct answer and module
+                explanation.
+              </p>
+            </div>
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2">
+              {mistakes
+                .slice()
+                .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+                .map((m) => (
+                  <div
+                    key={m.id}
+                    className="dh-simple-card flex flex-col justify-between gap-3 p-4"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="rounded-full border border-[#2b2728] bg-[#0f0d0e] px-2.5 py-0.5 text-[11px] font-semibold text-[#a8a2a3]">
+                          {m.sourceLabel}
+                        </span>
+                        {m.count > 1 && (
+                          <span className="dh-simple-tabular text-xs font-bold text-[#ffb454]">
+                            ×{m.count}
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="text-sm font-bold text-[#f4f1f0]">{m.prompt}</p>
+
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                        <span className="font-bold text-[#ff5d5d]">
+                          Your answer: {m.userAnswer}
+                        </span>
+                        <span className="font-bold text-[#2fd37a]">
+                          Correct answer: {m.correctAnswer}
+                        </span>
+                      </div>
+
+                      <p className="text-xs leading-relaxed text-[#a8a2a3]">
+                        <span className="font-semibold text-[#ff5d5d]">Why wrong: </span>
+                        <span>{m.whyWrong ?? MISSING_EXPLANATION_TEXT}</span>
+                        {" · "}
+                        <span className="font-semibold text-[#2fd37a]">Why right: </span>
+                        <span>{m.whyRight ?? MISSING_EXPLANATION_TEXT}</span>
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#2b2728] pt-2.5">
+                      <div className="flex flex-wrap items-center gap-3">
+                        {m.ruleId !== null && (
+                          <Link
+                            to="/grammar/rule/$id"
+                            params={{ id: String(m.ruleId) }}
+                            className="text-xs font-bold text-[#2fd37a] underline-offset-4 hover:underline"
+                          >
+                            Review the rule
+                          </Link>
+                        )}
+                        {m.wordId && myWordIndex.byWordLower.has(m.wordId.replace(/^word-/, "")) && (
+                          <Link
+                            to="/words/my/$wordId"
+                            params={{ wordId: m.wordId }}
+                            className="text-xs font-bold text-[#2fd37a] underline-offset-4 hover:underline"
+                          >
+                            Open word
+                          </Link>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => void removeMistake(m.id)}
+                        className="text-xs font-semibold text-[#a8a2a3] hover:text-[#f4f1f0]"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
-function DueReviewCard({
+export function DueReviewCard({
   wordRecord,
   words350,
   oxford,
   myWords,
   showArabic,
+  isSavedWord = true,
+  onRecordMistake,
+  onReviewLinkClick,
   onRate,
 }: {
   wordRecord: MyWordRecord;
@@ -765,9 +907,18 @@ function DueReviewCard({
   oxford: readonly OxfordWord[];
   myWords: readonly MyWordRecord[];
   showArabic: boolean;
+  isSavedWord?: boolean;
+  onRecordMistake: (input: RecordMistakeInput) => Promise<unknown>;
+  onReviewLinkClick?: () => void;
   onRate: (rating: "Again" | "Hard" | "Good" | "Easy") => Promise<void>;
 }) {
-  const [chosenIdx, setChosenIdx] = useState<number | null>(null);
+  const [answerState, setAnswerState] = useState<{
+    chosenIdx: number;
+    isCorrect: boolean;
+    userAnswer: string;
+    feedback: PracticeFeedbackResolution;
+  } | null>(null);
+
   const quiz = useMemo(
     () =>
       buildWordQuizQuestion({
@@ -783,6 +934,48 @@ function DueReviewCard({
   const resolvedAr = resolveDisplayArabic(showArabic, wordRecord.word, wordRecord.meaningAr, {
     allowDraft: false,
   });
+
+  const handleChooseOption = (idx: number) => {
+    if (answerState) return;
+    const isCorrect = idx === quiz.correctIndex;
+    const userAnswer = quiz.options[idx] ?? "";
+    const correctAnswer = quiz.options[quiz.correctIndex] ?? wordRecord.word;
+    const feedback = resolvePracticeFeedback({
+      source: "due_review",
+      itemId: `due-${wordRecord.id}`,
+      prompt: quiz.prompt,
+      isCorrect,
+      userAnswer,
+      correctAnswer,
+      moduleWhyRight: quiz.explanation,
+      moduleWhyWrong: quiz.whyWrong,
+      isFirstAttempt: true,
+    });
+
+    setAnswerState({
+      chosenIdx: idx,
+      isCorrect,
+      userAnswer,
+      feedback,
+    });
+
+    if (!isCorrect) {
+      void onRecordMistake({
+        kind: "word",
+        prompt: quiz.prompt,
+        userAnswer,
+        correctAnswer,
+        whyWrong: feedback.hasModuleWhyWrong ? feedback.whyWrong : null,
+        whyRight: feedback.hasModuleWhyRight ? feedback.whyRight : null,
+        ruleId: null,
+        wordId: wordRecord.id,
+        stageId: wordRecord.source.stageId,
+        sourceLabel: `Words review · ${wordRecord.word}`,
+      });
+    }
+  };
+
+  const wrongLocked = Boolean(answerState && !answerState.isCorrect);
 
   return (
     <div className="dh-simple-card space-y-5 p-6 sm:p-7">
@@ -809,40 +1002,77 @@ function DueReviewCard({
       <div className="grid gap-2.5 sm:grid-cols-2">
         {quiz.options.map((opt, idx) => {
           const isCorrect = idx === quiz.correctIndex;
-          const isPicked = chosenIdx === idx;
+          const isPicked = answerState?.chosenIdx === idx;
+          const showRight = Boolean(answerState) && isCorrect;
+          const showWrong = Boolean(answerState) && isPicked && !isCorrect;
           return (
             <button
               key={idx}
               type="button"
-              onClick={() => setChosenIdx(idx)}
+              disabled={Boolean(answerState)}
+              onClick={() => handleChooseOption(idx)}
               className={`flex min-h-[52px] items-center justify-between rounded-[12px] border px-4 text-left text-sm font-semibold ${
-                chosenIdx !== null && isCorrect
+                showRight
                   ? "dh-correct-anim border-[#2fd37a] bg-[#2fd37a] text-[#072213]"
-                  : isPicked && !isCorrect
+                  : showWrong
                     ? "dh-wrong-shake border-[#ff5d5d] bg-[#ff5d5d]/15 text-[#ff5d5d]"
                     : "border-[#2b2728] bg-[#0f0d0e] text-[#f4f1f0]"
               }`}
             >
               <span>{opt}</span>
-              {chosenIdx !== null && isCorrect && <Check className="size-4" aria-hidden="true" />}
+              {showRight && <Check className="size-4" aria-hidden="true" />}
+              {showWrong && <X className="size-4" aria-hidden="true" />}
             </button>
           );
         })}
       </div>
 
-      <div className="flex flex-wrap gap-2.5 pt-2">
-        {(["Again", "Hard", "Good", "Easy"] as const).map((r) => (
-          <button
-            key={r}
-            type="button"
-            onClick={() => void onRate(r)}
-            className={`dh-simple-btn flex-1 text-sm ${
-              r === "Good" ? "dh-simple-btn-primary" : "dh-simple-btn-surface"
-            }`}
-          >
-            {r}
-          </button>
-        ))}
+      <PracticeFeedbackPanel
+        status={answerState ? (answerState.isCorrect ? "correct" : "wrong") : "idle"}
+        userAnswer={answerState?.userAnswer ?? null}
+        correctAnswer={quiz.options[quiz.correctIndex] ?? wordRecord.word}
+        whyRight={answerState?.feedback.whyRight ?? null}
+        whyWrong={answerState?.feedback.whyWrong ?? null}
+        reviewLink={
+          isSavedWord
+            ? {
+                to: "/words/my/$wordId",
+                params: { wordId: wordRecord.id },
+                label: "Review the rule",
+              }
+            : {
+                to: "/words",
+                label: "Review the rule",
+              }
+        }
+        onReviewLinkClick={onReviewLinkClick}
+        nextLabel="Next"
+        onNext={answerState ? () => void onRate(answerState.isCorrect ? "Good" : "Again") : null}
+        showNextButton={Boolean(answerState)}
+        idlePrompt="Choose an option to check immediately."
+      />
+
+      <div className="flex flex-wrap gap-2.5 pt-1">
+        {(["Again", "Hard", "Good", "Easy"] as const).map((r) => {
+          const disabled = wrongLocked && r !== "Again";
+          return (
+            <button
+              key={r}
+              type="button"
+              disabled={disabled}
+              onClick={() => void onRate(wrongLocked ? "Again" : r)}
+              className={`dh-simple-btn flex-1 text-sm ${
+                wrongLocked && r === "Again"
+                  ? "dh-simple-btn-primary"
+                  : r === "Good" && !wrongLocked
+                    ? "dh-simple-btn-primary"
+                    : "dh-simple-btn-surface"
+              } ${disabled ? "opacity-40" : ""}`}
+            >
+              {r}
+            </button>
+          );
+        })}
       </div>
     </div>
   );

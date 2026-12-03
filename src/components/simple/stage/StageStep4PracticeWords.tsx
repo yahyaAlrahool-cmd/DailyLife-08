@@ -225,12 +225,12 @@ function WordPracticeView({
   const [typeFocusSignal, setTypeFocusSignal] = useState(0);
 
   const speech = useSpeechRecognition({
-    continuous: false,
-    interimResults: false,
+    continuous: true,
+    interimResults: true,
     lang: "en-US",
     paused: sessionPaused,
-    onFinalSegment: (segment) => {
-      const score = scoreSpokenWordMatch(word, segment);
+    onFinalSegment: (_segment, fullTranscript) => {
+      const score = scoreSpokenWordMatch(word, fullTranscript);
       setMatchPct(score);
       onPracticed();
     },
@@ -304,16 +304,19 @@ function WordPracticeView({
                 if (speech.listening) {
                   speech.stop();
                 } else {
-                  void speech.start({ continuous: false });
+                  speech.setTranscript("");
+                  void speech.start({ continuous: true });
                 }
               }}
               aria-pressed={speech.listening}
-              className={`dh-simple-btn dh-simple-btn-primary min-h-[56px] px-7 text-base ${
-                speech.listening ? "dh-mic-pulse" : ""
+              className={`dh-simple-btn min-h-[56px] px-7 text-base ${
+                speech.listening
+                  ? "dh-mic-pulse border border-[#ff5d5d]/50 bg-[#2a1718] text-[#ffb4a8]"
+                  : "dh-simple-btn-primary"
               }`}
             >
               <Mic className="size-5" aria-hidden="true" />
-              <span>{speech.listening ? "Listening..." : "Say it"}</span>
+              <span>{speech.listening ? "Stop" : "Say it"}</span>
             </button>
             <button
               type="button"
@@ -323,6 +326,19 @@ function WordPracticeView({
               Type it
             </button>
           </div>
+
+          {(speech.listening || speech.displayTranscript) && (
+            <p className="text-sm leading-relaxed text-[#a8a2a3]">
+              Heard:{" "}
+              {speech.transcript && <span className="text-[#f4f1f0]">{speech.transcript}</span>}
+              {speech.transcript && speech.interimTranscript ? " " : ""}
+              {speech.interimTranscript && (
+                <span className="text-[#a8a2a3] italic">{speech.interimTranscript}</span>
+              )}
+              {!speech.transcript && !speech.interimTranscript && "listening..."}
+              {speech.restartCount > 0 && ` · Mic restarted ${speech.restartCount}x`}
+            </p>
+          )}
 
           {typeMatched && (
             <p className="text-sm font-semibold text-[#2fd37a]">

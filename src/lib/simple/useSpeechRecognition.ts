@@ -4,12 +4,68 @@ import {
   classifyRecognitionError,
   getRecognitionConstructor,
   isRestartStorm,
-  STORM_ISSUE,
   type RecognitionIssue,
   type SpeechRecognitionLike,
 } from "@/lib/speech";
+import { logPerfEvent } from "@/lib/simple/perf-logger";
 
 export type MicPermissionState = "granted" | "prompt" | "denied" | "unknown";
+export type MicLifecycleState = "idle" | "listening" | "restarting" | "stopped" | "error";
+
+export interface MicDiagnosticsSnapshot {
+  state: MicLifecycleState;
+  restarts: number;
+  lastError: string | null;
+}
+
+const micDiagListeners = new Set<(snap: MicDiagnosticsSnapshot) => void>();
+let currentMicDiagnostics: MicDiagnosticsSnapshot = {
+  state: "idle",
+  restarts: 0,
+  lastError: null,
+};
+
+function publishMicDiagnostics(patch: Partial<MicDiagnosticsSnapshot>): void {
+  const next: MicDiagnosticsSnapshot = {
+    ...currentMicDiagnostics,
+    ...patch,
+  };
+  if (
+    next.state === currentMicDiagnostics.state &&
+    next.restarts === currentMicDiagnostics.restarts &&
+    next.lastError === currentMicDiagnostics.lastError
+  ) {
+    return;
+  }
+  currentMicDiagnostics = next;
+  micDiagListeners.forEach((cb) => cb(currentMicDiagnostics));
+}
+
+export function getMicDiagnostics(): MicDiagnosticsSnapshot {
+  return currentMicDiagnostics;
+}
+
+export function subscribeMicDiagnostics(
+  listener: (snap: MicDiagnosticsSnapshot) => void,
+): () => void {
+  micDiagListeners.add(listener);
+  listener(currentMicDiagnostics);
+  return () => {
+    micDiagListeners.delete(listener);
+  };
+}
+
+const activeStopCallbacks = new Set<() => void>();
+
+export function stopAllSpeechRecognition(): void {
+  activeStopCallbacks.forEach((fn) => {
+    try {
+      fn();
+    } catch {
+      // ignore cleanup failures during route change
+    }
+  });
+}
 
 export function detectPreviewIframe(): boolean {
   if (typeof window === "undefined") return false;
@@ -63,14 +119,24 @@ export function buildSpeechErrorState(
   if (errorCode === "network") {
     return {
       ...base,
-      message: "Speech service network error. Check your internet connection or type instead.",
-      shouldOpenTypedFallback: true,
+      fatal: false,
+      message: "Temporary speech connection issue — keeping mic active.",
+      shouldOpenTypedFallback: false,
     };
   }
   if (errorCode === "no-speech") {
     return {
       ...base,
-      message: "No speech heard yet — keep speaking clearly or type instead.",
+      fatal: false,
+      message: "No speech heard yet — keep speaking clearly or tap Stop.",
+      shouldOpenTypedFallback: false,
+    };
+  }
+  if (errorCode === "aborted") {
+    return {
+      ...base,
+      fatal: false,
+      message: "",
       shouldOpenTypedFallback: false,
     };
   }
@@ -110,6 +176,9 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions = {}) 
   const [permissionState, setPermissionState] = useState<MicPermissionState>("unknown");
   const [isPreviewIframe, setIsPreviewIframe] = useState(false);
   const [listening, setListening] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [restartCount, setRestartCount] = useState(0);
+  const [lastErrorCode, setLastErrorCode] = useState<string | null>(null);
   const [transcript, setTranscript] = useState(initialTranscript);
   const [interimTranscript, setInterimTranscript] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -118,12 +187,47 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions = {}) 
   const recRef = useRef<SpeechRecognitionLike | null>(null);
   const permStatusRef = useRef<PermissionStatus | null>(null);
   const wantListeningRef = useRef(false);
-  const transcriptRef = useRef(transcript);
-  transcriptRef.current = transcript;
+  const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const restartAttemptRef = useRef(0);
+  const restartCountRef = useRef(0);
+  const activeContinuousRef = useRef(continuous);
+  // Strictly append-only ref holding finalized transcript across restarts & pauses
+  const finalTranscriptRef = useRef(initialTranscript);
   const onFinalRef = useRef(onFinalSegment);
   onFinalRef.current = onFinalSegment;
   const restartTimestampsRef = useRef<number[]>([]);
   const mountedRef = useRef(true);
+
+  const clearRestartTimer = useCallback(() => {
+    if (restartTimerRef.current !== null) {
+      clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+  }, []);
+
+  const detachRecognition = useCallback(
+    (rec: SpeechRecognitionLike | null, mode: "stop" | "abort") => {
+      if (!rec) return;
+      rec.onstart = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        if (mode === "abort" && typeof rec.abort === "function") {
+          rec.abort();
+        } else {
+          rec.stop();
+        }
+      } catch {
+        try {
+          rec.abort?.();
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [],
+  );
 
   const refreshPermissionState = useCallback(async (): Promise<MicPermissionState> => {
     if (
@@ -160,6 +264,21 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions = {}) 
     }
   }, []);
 
+  const stop = useCallback(() => {
+    wantListeningRef.current = false;
+    clearRestartTimer();
+    restartAttemptRef.current = 0;
+    const rec = recRef.current;
+    recRef.current = null;
+    detachRecognition(rec, "stop");
+    if (mountedRef.current) {
+      setListening(false);
+      setRestarting(false);
+      setInterimTranscript("");
+    }
+    publishMicDiagnostics({ state: "stopped", restarts: restartCountRef.current });
+  }, [clearRestartTimer, detachRecognition]);
+
   useEffect(() => {
     mountedRef.current = true;
     const hasCtor = getRecognitionConstructor() !== null;
@@ -167,72 +286,63 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions = {}) 
     setSupported(hasCtor);
     setIsPreviewIframe(inIframe);
     void refreshPermissionState();
+    activeStopCallbacks.add(stop);
+
     return () => {
       mountedRef.current = false;
+      activeStopCallbacks.delete(stop);
       wantListeningRef.current = false;
+      clearRestartTimer();
       if (permStatusRef.current) {
         permStatusRef.current.onchange = null;
         permStatusRef.current = null;
       }
       const rec = recRef.current;
-      if (rec) {
-        rec.onstart = null;
-        rec.onresult = null;
-        rec.onerror = null;
-        rec.onend = null;
-        try {
-          rec.abort?.();
-        } catch {
-          // ignore
-        }
-      }
       recRef.current = null;
+      detachRecognition(rec, "abort");
+      publishMicDiagnostics({ state: "idle", restarts: 0, lastError: null });
     };
-  }, [refreshPermissionState]);
-
-  const stop = useCallback(() => {
-    wantListeningRef.current = false;
-    setListening(false);
-    setInterimTranscript("");
-    const rec = recRef.current;
-    if (rec) {
-      rec.onstart = null;
-      rec.onresult = null;
-      rec.onerror = null;
-      rec.onend = null;
-      try {
-        rec.stop();
-      } catch {
-        try {
-          rec.abort?.();
-        } catch {
-          // ignore
-        }
-      }
-    }
-    recRef.current = null;
-  }, []);
+  }, [refreshPermissionState, clearRestartTimer, detachRecognition, stop]);
 
   useEffect(() => {
-    if (paused && listening) {
+    if (paused && (listening || restarting)) {
       stop();
     }
-  }, [paused, listening, stop]);
+  }, [paused, listening, restarting, stop]);
 
   const startSession = useCallback(
-    (overrideContinuous?: boolean) => {
+    (overrideContinuous?: boolean, isAutoRestart = false): boolean => {
       const Ctor = getRecognitionConstructor();
       if (!Ctor) {
         setErrorMessage(
           "Voice recognition is not supported in this browser. Type your response below instead.",
         );
         setShouldFallbackToText(true);
+        publishMicDiagnostics({ state: "error", lastError: "unsupported" });
         return false;
       }
 
       const useContinuous = overrideContinuous ?? continuous;
+      activeContinuousRef.current = useContinuous;
       wantListeningRef.current = true;
-      setErrorMessage(null);
+      clearRestartTimer();
+
+      if (!isAutoRestart) {
+        restartAttemptRef.current = 0;
+        restartCountRef.current = 0;
+        restartTimestampsRef.current = [];
+        setRestartCount(0);
+        setErrorMessage(null);
+        setLastErrorCode(null);
+        publishMicDiagnostics({ state: "listening", restarts: 0, lastError: null });
+      }
+
+      // Cleanly close any lingering prior instance before spawning a fresh one
+      if (recRef.current) {
+        const prev = recRef.current;
+        recRef.current = null;
+        detachRecognition(prev, "abort");
+      }
 
       try {
         const rec = new Ctor();
@@ -240,53 +350,81 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions = {}) 
         rec.continuous = useContinuous;
         rec.interimResults = interimResults;
 
+        let lastFinalIdxProcessed = -1;
+
         rec.onstart = () => {
           if (!mountedRef.current) return;
+          restartAttemptRef.current = 0;
           setListening(true);
+          setRestarting(false);
           setErrorMessage(null);
+          publishMicDiagnostics({
+            state: "listening",
+            restarts: restartCountRef.current,
+          });
         };
 
         rec.onresult = (evt) => {
           if (!mountedRef.current) return;
           let finalAdd = "";
           let interim = "";
-          for (let i = evt.resultIndex; i < evt.results.length; i++) {
+          const startIdx = Math.max(0, evt.resultIndex ?? 0);
+
+          for (let i = startIdx; i < evt.results.length; i++) {
             const row = evt.results[i];
             const piece = row?.[0]?.transcript ?? "";
             if (!piece) continue;
             if (row?.isFinal) {
-              finalAdd = appendTranscript(finalAdd, piece);
+              if (i > lastFinalIdxProcessed) {
+                lastFinalIdxProcessed = i;
+                finalAdd = appendTranscript(finalAdd, piece);
+              }
             } else {
               interim = appendTranscript(interim, piece);
             }
           }
+
           setInterimTranscript(interim);
           if (finalAdd) {
-            const nextFull = appendTranscript(transcriptRef.current, finalAdd);
-            transcriptRef.current = nextFull;
+            const nextFull = appendTranscript(finalTranscriptRef.current, finalAdd);
+            finalTranscriptRef.current = nextFull;
             setTranscript(nextFull);
             setInterimTranscript("");
             onFinalRef.current?.(finalAdd, nextFull);
             if (!useContinuous) {
               wantListeningRef.current = false;
               setListening(false);
+              setRestarting(false);
+              publishMicDiagnostics({ state: "stopped", restarts: restartCountRef.current });
             }
           }
         };
 
         rec.onerror = (evt) => {
           if (!mountedRef.current) return;
-          const mapped = buildSpeechErrorState(evt.error, isPreviewIframe);
+          const code = evt?.error ?? "unknown";
+          setLastErrorCode(code);
+          logPerfEvent("mic:error", code);
+
+          const mapped = buildSpeechErrorState(code, isPreviewIframe);
           if (mapped.message) {
             setErrorMessage(mapped.message);
           }
           if (mapped.shouldOpenTypedFallback) {
             setShouldFallbackToText(true);
           }
+          publishMicDiagnostics({
+            state: mapped.fatal ? "error" : wantListeningRef.current ? "listening" : "stopped",
+            restarts: restartCountRef.current,
+            lastError: code,
+          });
+
           if (mapped.fatal) {
             wantListeningRef.current = false;
+            clearRestartTimer();
             setListening(false);
-            if (evt.error === "not-allowed" || evt.error === "service-not-allowed") {
+            setRestarting(false);
+            if (code === "not-allowed" || code === "service-not-allowed") {
               setPermissionState("denied");
             }
           }
@@ -294,43 +432,90 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions = {}) 
 
         rec.onend = () => {
           if (!mountedRef.current) return;
+          // Detach ended instance cleanly; never erase finalTranscriptRef
+          if (recRef.current === rec) {
+            rec.onstart = null;
+            rec.onresult = null;
+            rec.onerror = null;
+            rec.onend = null;
+            recRef.current = null;
+          }
           setInterimTranscript("");
+
           if (!wantListeningRef.current || !useContinuous) {
             setListening(false);
+            setRestarting(false);
+            publishMicDiagnostics({ state: "stopped", restarts: restartCountRef.current });
             return;
           }
+
           const now = Date.now();
           restartTimestampsRef.current = [
             ...restartTimestampsRef.current.filter((t) => now - t <= 6000),
             now,
           ];
-          if (isRestartStorm(restartTimestampsRef.current, now)) {
+          if (isRestartStorm(restartTimestampsRef.current, now, 12, 6000)) {
             wantListeningRef.current = false;
             setListening(false);
-            setErrorMessage(STORM_ISSUE.message);
+            setRestarting(false);
+            setErrorMessage(
+              "Speech recognition kept disconnecting. Check your microphone or tap Start again.",
+            );
             setShouldFallbackToText(true);
+            publishMicDiagnostics({
+              state: "error",
+              restarts: restartCountRef.current,
+              lastError: "restart-storm",
+            });
             return;
           }
-          try {
-            rec.start();
-          } catch {
-            wantListeningRef.current = false;
-            setListening(false);
-          }
+
+          const attempt = restartAttemptRef.current;
+          restartAttemptRef.current = attempt + 1;
+          restartCountRef.current += 1;
+          setRestartCount(restartCountRef.current);
+          setRestarting(true);
+          publishMicDiagnostics({
+            state: "restarting",
+            restarts: restartCountRef.current,
+          });
+          logPerfEvent("mic:autoRestart", `restart #${restartCountRef.current}`);
+
+          const delayMs = Math.min(800, Math.round(160 * Math.pow(1.5, attempt)));
+          restartTimerRef.current = setTimeout(() => {
+            restartTimerRef.current = null;
+            if (!mountedRef.current || !wantListeningRef.current) {
+              if (mountedRef.current) {
+                setListening(false);
+                setRestarting(false);
+              }
+              return;
+            }
+            startSession(useContinuous, true);
+          }, delayMs);
         };
 
         recRef.current = rec;
         rec.start();
+        setListening(true);
         return true;
-      } catch {
+      } catch (err) {
         wantListeningRef.current = false;
         setListening(false);
+        setRestarting(false);
         setShouldFallbackToText(true);
+        const msg = err instanceof Error ? err.message : "start-failed";
+        setLastErrorCode(msg);
         setErrorMessage("Could not start microphone. Type your response below instead.");
+        publishMicDiagnostics({
+          state: "error",
+          restarts: restartCountRef.current,
+          lastError: msg,
+        });
         return false;
       }
     },
-    [continuous, interimResults, lang, isPreviewIframe],
+    [continuous, interimResults, lang, isPreviewIframe, clearRestartTimer, detachRecognition],
   );
 
   const start = useCallback(
@@ -344,9 +529,10 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions = {}) 
         });
         setErrorMessage(msg);
         setShouldFallbackToText(true);
+        publishMicDiagnostics({ state: "error", lastError: "permission-denied" });
         return false;
       }
-      return startSession(opts?.continuous);
+      return startSession(opts?.continuous, false);
     },
     [refreshPermissionState, isPreviewIframe, startSession],
   );
@@ -378,11 +564,11 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions = {}) 
         return false;
       }
     }
-    return startSession();
+    return startSession(activeContinuousRef.current, false);
   }, [refreshPermissionState, isPreviewIframe, startSession]);
 
   const resetTranscript = useCallback((next = "") => {
-    transcriptRef.current = next;
+    finalTranscriptRef.current = next;
     setTranscript(next);
     setInterimTranscript("");
   }, []);
@@ -391,7 +577,10 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions = {}) 
     supported,
     permissionState,
     isPreviewIframe,
-    listening,
+    listening: listening || restarting,
+    restarting,
+    restartCount,
+    lastErrorCode,
     transcript,
     interimTranscript,
     displayTranscript: normalizeCombinedTranscript(transcript, interimTranscript),

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check } from "lucide-react";
+import { Check, X } from "lucide-react";
 import type { GrammarProgressState, GrammarRule } from "@/lib/simple/schemas";
 import {
   buildGrammarExercises,
@@ -9,6 +9,12 @@ import {
 import { findGrammarRule, getGrammarStageNode, sampleMixRuleIds } from "@/lib/simple/grammar-path";
 import { resolveDisplayArabic } from "@/lib/simple/arabic";
 import { createPathFsrsCard, reviewPathFsrsCard } from "@/lib/path/fsrs";
+import { useSimpleStoreActions } from "@/lib/simple/store/useSimpleStore";
+import type { RecordMistakeInput } from "@/lib/simple/store/types";
+import {
+  resolvePracticeFeedback,
+  type PracticeFeedbackResolution,
+} from "@/lib/simple/practice-feedback";
 import {
   useHasSessionFooter,
   useRegisterSessionFooter,
@@ -17,6 +23,7 @@ import { StageColumns } from "@/components/simple/stage/StageColumns";
 import { ArabicText } from "@/components/simple/stage/ArabicText";
 import { TapTranslate } from "@/components/simple/stage/TapTranslate";
 import { DraggableWordBuilder } from "@/components/simple/stage/DraggableWordBuilder";
+import { PracticeFeedbackPanel } from "@/components/simple/stage/PracticeFeedbackPanel";
 
 interface StageStep6GrammarProps {
   grammarStageId: number;
@@ -30,10 +37,17 @@ interface StageStep6GrammarProps {
   initialShowingIntro?: boolean;
   initialItemIndex?: number;
   onSaveGrammarProgress: (next: Partial<GrammarProgressState>) => Promise<unknown>;
+  onRecordMistake?: (input: RecordMistakeInput) => Promise<unknown>;
   onRecordCounts: (correct: number, total: number) => void;
   onProgressReport?: (showingIntro: boolean, itemIdx: number, totalItems: number) => void;
   onBackStep?: () => void;
   onCompleteStep: () => void;
+}
+
+interface GrammarAttemptRecord {
+  isCorrect: boolean;
+  userAnswer: string;
+  feedback: PracticeFeedbackResolution;
 }
 
 export function StageStep6Grammar({
@@ -48,6 +62,7 @@ export function StageStep6Grammar({
   initialShowingIntro,
   initialItemIndex = 0,
   onSaveGrammarProgress,
+  onRecordMistake,
   onRecordCounts,
   onProgressReport,
   onBackStep,
@@ -57,6 +72,8 @@ export function StageStep6Grammar({
   const kind = overrideKind ?? node.kind;
   const primaryRule = findGrammarRule(grammarRules, node.primaryRuleId);
   const hasSessionFooter = useHasSessionFooter();
+  const { recordMistake: storeRecordMistake } = useSimpleStoreActions();
+  const saveMistake = onRecordMistake ?? storeRecordMistake;
 
   const selectedMixRules = useMemo(() => {
     if (kind !== "mix") return [primaryRule];
@@ -85,33 +102,70 @@ export function StageStep6Grammar({
   const [itemIdx, setItemIdx] = useState(() =>
     Math.max(0, Math.min(Math.max(0, exercises.length - 1), initialItemIndex)),
   );
-  const [correctCount, setCorrectCount] = useState(0);
-  const [selectedChoice, setSelectedChoice] = useState<string | null>(null);
-  const [checked, setChecked] = useState(false);
-  const [isRight, setIsRight] = useState(false);
+  const [attemptsByIndex, setAttemptsByIndex] = useState<Record<number, GrammarAttemptRecord>>({});
 
   const currentItem: GrammarExerciseItem | undefined = exercises[itemIdx];
+  const currentAttempt = attemptsByIndex[itemIdx];
+  const checked = Boolean(currentAttempt);
+  const selectedChoice = currentAttempt?.userAnswer ?? null;
 
   useEffect(() => {
     onProgressReport?.(showingIntroCard, itemIdx + 1, exercises.length);
   }, [showingIntroCard, itemIdx, exercises.length]);
 
-  const handleCheckAnswer = async (isCorrectAnswer: boolean) => {
-    if (!currentItem || checked) return;
-    setChecked(true);
-    setIsRight(isCorrectAnswer);
+  const handleCheckAnswer = async (isCorrectAnswer: boolean, userAnswerRaw: string) => {
+    if (!currentItem || attemptsByIndex[itemIdx]) return;
 
-    const nextCorrect = isCorrectAnswer ? correctCount + 1 : correctCount;
-    if (isCorrectAnswer) {
-      setCorrectCount(nextCorrect);
+    const userAnswer = userAnswerRaw.trim() || "(empty)";
+    const activeRule = findGrammarRule(grammarRules, currentItem.ruleId);
+    const moduleWhyRight = currentItem.explanation || activeRule.usage || null;
+    const moduleWhyWrong = currentItem.wrongReasons?.[userAnswer] ?? currentItem.whyWrong ?? null;
+
+    const feedback = resolvePracticeFeedback({
+      source: "grammar",
+      itemId: currentItem.id,
+      prompt: currentItem.prompt,
+      isCorrect: isCorrectAnswer,
+      userAnswer,
+      correctAnswer: currentItem.correctAnswer,
+      moduleWhyRight,
+      moduleWhyWrong,
+      isFirstAttempt: true,
+    });
+
+    const nextAttempts: Record<number, GrammarAttemptRecord> = {
+      ...attemptsByIndex,
+      [itemIdx]: {
+        isCorrect: isCorrectAnswer,
+        userAnswer,
+        feedback,
+      },
+    };
+    setAttemptsByIndex(nextAttempts);
+
+    const totalCorrect = Object.values(nextAttempts).filter((a) => a.isCorrect).length;
+    const totalAnswered = Object.keys(nextAttempts).length;
+    onRecordCounts(totalCorrect, totalAnswered);
+
+    if (!isCorrectAnswer) {
+      void saveMistake({
+        kind: "grammar",
+        prompt: currentItem.prompt,
+        userAnswer,
+        correctAnswer: currentItem.correctAnswer,
+        whyWrong: feedback.hasModuleWhyWrong ? feedback.whyWrong : null,
+        whyRight: feedback.hasModuleWhyRight ? feedback.whyRight : null,
+        ruleId: currentItem.ruleId,
+        wordId: null,
+        stageId: `grammar-${node.stageId}`,
+        sourceLabel: `Grammar · Rule ${currentItem.ruleId} (${currentItem.ruleTitle})`,
+      });
     }
-    const answeredSoFar = itemIdx + 1;
-    onRecordCounts(nextCorrect, answeredSoFar);
 
     const key = String(currentItem.ruleId);
     const prevAttempts = grammarState.ruleAttempts[key] ?? 0;
     const prevAcc = grammarState.ruleAccuracy[key] ?? 100;
-    const itemScore = isCorrectAnswer ? 100 : 0;
+    const itemScore = feedback.score;
     const nextAcc = Math.round((prevAcc * prevAttempts + itemScore) / (prevAttempts + 1));
 
     const existingCard =
@@ -132,9 +186,7 @@ export function StageStep6Grammar({
   };
 
   const goNextItem = async () => {
-    setChecked(false);
-    setIsRight(false);
-    setSelectedChoice(null);
+    if (!attemptsByIndex[itemIdx]) return;
 
     if (itemIdx < exercises.length - 1) {
       setItemIdx((i) => i + 1);
@@ -163,9 +215,6 @@ export function StageStep6Grammar({
           backLabel: "Back",
           onBack: () => {
             if (itemIdx > 0) {
-              setChecked(false);
-              setIsRight(false);
-              setSelectedChoice(null);
               setItemIdx((i) => i - 1);
             } else if (kind === "intro") {
               setShowingIntroCard(true);
@@ -174,7 +223,7 @@ export function StageStep6Grammar({
             }
           },
           backDisabled: itemIdx === 0 && kind !== "intro" && !onBackStep,
-          primaryLabel: itemIdx < exercises.length - 1 ? "Next question" : "Next: Free writing",
+          primaryLabel: itemIdx < exercises.length - 1 ? "Next" : "Next: Free writing",
           primaryDisabled: !checked,
           onPrimary: () => {
             if (checked) {
@@ -290,6 +339,12 @@ export function StageStep6Grammar({
     </div>
   );
 
+  const feedbackStatus = currentAttempt
+    ? currentAttempt.isCorrect
+      ? "correct"
+      : "wrong"
+    : "idle";
+
   /* ---------------- PRACTICE EXERCISES ---------------- */
   const exerciseMain = (
     <div className="dh-fade-up flex h-full min-h-0 flex-col gap-3 overflow-hidden">
@@ -308,105 +363,98 @@ export function StageStep6Grammar({
         ))}
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col justify-center gap-5 pb-[6vh]">
-        <p className="max-w-[65ch] text-[clamp(22px,2.2vw,36px)] font-bold leading-snug text-[#f4f1f0]">
-          {currentItem.prompt}{" "}
-          <span className="text-[#a8a2a3]">
-            · {itemIdx + 1} of {exercises.length}
-          </span>
-        </p>
+      <div className="flex min-h-0 flex-1 flex-col justify-between gap-3 pb-2">
+        <div className="flex min-h-0 flex-1 flex-col justify-center gap-4">
+          <p className="max-w-[65ch] text-[clamp(20px,2vw,34px)] font-bold leading-snug text-[#f4f1f0]">
+            {currentItem.prompt}{" "}
+            <span className="text-[#a8a2a3]">
+              · {itemIdx + 1} of {exercises.length}
+            </span>
+          </p>
 
-        {/* Fill Gap or Fix Error */}
-        {(currentItem.type === "fill_gap" || currentItem.type === "fix_error") && (
-          <div className="flex flex-col gap-3">
-            {currentItem.options.map((opt) => {
-              const isPicked = selectedChoice === opt;
-              const isCorrect =
-                opt.toLowerCase().trim() === currentItem.correctAnswer.toLowerCase().trim();
-              const showRight = checked && isCorrect;
-              const showWrong = checked && isPicked && !isCorrect;
+          {/* Fill Gap or Fix Error */}
+          {(currentItem.type === "fill_gap" || currentItem.type === "fix_error") && (
+            <div className="flex flex-col gap-2.5">
+              {currentItem.options.map((opt) => {
+                const isPicked = selectedChoice === opt;
+                const isCorrect =
+                  opt.toLowerCase().trim() === currentItem.correctAnswer.toLowerCase().trim();
+                const showRight = checked && isCorrect;
+                const showWrong = checked && isPicked && !isCorrect;
 
-              return (
-                <button
-                  key={opt}
-                  type="button"
-                  disabled={checked}
-                  onClick={() => {
-                    setSelectedChoice(opt);
-                    void handleCheckAnswer(isCorrect);
-                  }}
-                  className={`dh-option-row flex w-full items-center justify-between rounded-[14px] border text-left font-bold transition-colors ${
-                    showRight
-                      ? "dh-correct-anim border-[#2fd37a] bg-[#2fd37a]/15 text-[#2fd37a]"
-                      : showWrong
-                        ? "dh-wrong-shake border-[#ff5d5d] bg-[#ff5d5d]/15 text-[#ff5d5d]"
-                        : "border-[#2b2728] bg-[#1b1819] text-[#f4f1f0] hover:bg-[#231f21]"
-                  }`}
-                >
-                  <span>{opt}</span>
-                  {showRight && <Check className="size-5 shrink-0" aria-hidden="true" />}
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Word Order Builder (Drag and drop + tap + keyboard) */}
-        {currentItem.type === "word_order" && (
-          <DraggableWordBuilder
-            key={currentItem.id}
-            tokens={currentItem.options}
-            expectedTokens={
-              currentItem.orderedTokens ??
-              currentItem.correctAnswer.trim().split(/\s+/).filter(Boolean)
-            }
-            mode="words"
-            checked={checked}
-            onCheckResult={(res) => {
-              void handleCheckAnswer(res.isCorrect);
-            }}
-          />
-        )}
-
-        {/* Scramble (Drag and drop + tap + keyboard letter tiles) */}
-        {currentItem.type === "scramble" && (
-          <DraggableWordBuilder
-            key={currentItem.id}
-            tokens={currentItem.scrambledLetters ?? currentItem.correctAnswer.split("")}
-            expectedTokens={currentItem.correctAnswer.split("")}
-            mode="letters"
-            checked={checked}
-            onCheckResult={(res) => {
-              void handleCheckAnswer(res.isCorrect);
-            }}
-          />
-        )}
-
-        {checked && (
-          <div className="dh-simple-card dh-fade-up flex shrink-0 flex-wrap items-center justify-between gap-3 p-4">
-            <div>
-              {currentItem.type === "fill_gap" || currentItem.type === "fix_error" ? (
-                <p className={`text-sm font-bold ${isRight ? "text-[#2fd37a]" : "text-[#ff5d5d]"}`}>
-                  {isRight ? "Correct!" : `Answer: ${currentItem.correctAnswer}`}
-                </p>
-              ) : (
-                <p className={`text-sm font-bold ${isRight ? "text-[#2fd37a]" : "text-[#ff5d5d]"}`}>
-                  {isRight ? "Correct!" : "Review the correct order above."}
-                </p>
-              )}
-              <p className="mt-1 text-xs text-[#a8a2a3]">{currentItem.explanation}</p>
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    disabled={checked}
+                    onClick={() => {
+                      void handleCheckAnswer(isCorrect, opt);
+                    }}
+                    className={`dh-option-row flex w-full items-center justify-between rounded-[14px] border text-left font-bold transition-colors ${
+                      showRight
+                        ? "dh-correct-anim border-[#2fd37a] bg-[#2fd37a]/15 text-[#2fd37a]"
+                        : showWrong
+                          ? "dh-wrong-shake border-[#ff5d5d] bg-[#ff5d5d]/15 text-[#ff5d5d]"
+                          : "border-[#2b2728] bg-[#1b1819] text-[#f4f1f0] hover:bg-[#231f21]"
+                    }`}
+                  >
+                    <span>{opt}</span>
+                    {showRight && <Check className="size-5 shrink-0" aria-hidden="true" />}
+                    {showWrong && <X className="size-5 shrink-0" aria-hidden="true" />}
+                  </button>
+                );
+              })}
             </div>
-            {!hasSessionFooter && (
-              <button
-                type="button"
-                onClick={() => void goNextItem()}
-                className="dh-simple-btn dh-simple-btn-primary"
-              >
-                {itemIdx < exercises.length - 1 ? "Next question" : "Continue"}
-              </button>
-            )}
-          </div>
-        )}
+          )}
+
+          {/* Word Order Builder (Drag and drop + tap + keyboard) */}
+          {currentItem.type === "word_order" && (
+            <DraggableWordBuilder
+              key={currentItem.id}
+              tokens={currentItem.options}
+              expectedTokens={
+                currentItem.orderedTokens ??
+                currentItem.correctAnswer.trim().split(/\s+/).filter(Boolean)
+              }
+              mode="words"
+              checked={checked}
+              onCheckResult={(res) => {
+                void handleCheckAnswer(res.isCorrect, res.userText);
+              }}
+            />
+          )}
+
+          {/* Scramble (Drag and drop + tap + keyboard letter tiles) */}
+          {currentItem.type === "scramble" && (
+            <DraggableWordBuilder
+              key={currentItem.id}
+              tokens={currentItem.scrambledLetters ?? currentItem.correctAnswer.split("")}
+              expectedTokens={currentItem.correctAnswer.split("")}
+              mode="letters"
+              checked={checked}
+              onCheckResult={(res) => {
+                void handleCheckAnswer(res.isCorrect, res.userText);
+              }}
+            />
+          )}
+        </div>
+
+        <PracticeFeedbackPanel
+          status={feedbackStatus}
+          userAnswer={currentAttempt?.userAnswer ?? null}
+          correctAnswer={currentItem.correctAnswer}
+          whyRight={currentAttempt?.feedback.whyRight ?? null}
+          whyWrong={currentAttempt?.feedback.whyWrong ?? null}
+          reviewLink={{
+            to: "/grammar/rule/$id",
+            params: { id: String(currentItem.ruleId) },
+            label: "Review the rule",
+          }}
+          nextLabel={itemIdx < exercises.length - 1 ? "Next" : "Finish practice"}
+          onNext={checked ? () => void goNextItem() : null}
+          showNextButton={checked}
+          idlePrompt="Pick or build your answer to see instant feedback."
+        />
       </div>
     </div>
   );

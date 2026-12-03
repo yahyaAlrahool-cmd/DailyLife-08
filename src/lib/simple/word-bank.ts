@@ -103,9 +103,12 @@ export function rateMyWordWithFsrs(
 
 export interface WordQuizQuestion {
   word: string;
+  wordId: string | null;
   prompt: string;
   options: string[];
   correctIndex: number;
+  explanation: string | null;
+  whyWrong: string | null;
 }
 
 const FALLBACK_DISTRACTORS = [
@@ -158,13 +161,23 @@ export function buildWordQuizQuestion(input: {
   const options = [...distractors];
   options.splice(correctIndex, 0, answerWord);
 
+  // Only surface genuine module explanations (never placeholder "Used in ..." text)
+  const rawMeaning = matchMine?.meaningEn?.trim() ?? "";
+  const isSyntheticPlaceholder =
+    rawMeaning.startsWith("Used in ") || rawMeaning.startsWith("Saved from ");
+  const moduleExplanation =
+    rawMeaning.length > 0 && !isSyntheticPlaceholder ? rawMeaning : null;
+
   return {
     word: input.targetWord,
+    wordId: matchMine?.id ?? null,
     prompt: blanked.includes("____")
       ? `Choose the word that fits: "${blanked}"`
       : `Choose the matching word for this context: "${input.sentence}"`,
     options: options.slice(0, 4),
     correctIndex,
+    explanation: moduleExplanation,
+    whyWrong: null,
   };
 }
 

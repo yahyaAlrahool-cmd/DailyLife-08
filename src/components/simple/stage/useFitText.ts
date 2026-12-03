@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { logPerfEvent } from "@/lib/simple/perf-logger";
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : () => {};
 
@@ -9,6 +10,7 @@ export interface UseFitTextOptions {
   minFontPx?: number;
   maxFontPx?: number;
   textKey: string | number;
+  lockSize?: boolean;
 }
 
 export interface UseFitTextResult {
@@ -22,12 +24,15 @@ export function useFitText({
   minFontPx = 18,
   maxFontPx = 48,
   textKey,
+  lockSize = false,
 }: UseFitTextOptions): UseFitTextResult {
   const safeMin = Math.max(DESIGN_MIN_FONT_PX, Math.min(DESIGN_MAX_FONT_PX, Math.round(minFontPx)));
   const safeMax = Math.min(DESIGN_MAX_FONT_PX, Math.max(safeMin, Math.round(maxFontPx)));
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const measureRef = useRef<HTMLDivElement | null>(null);
+  const lockSizeRef = useRef(lockSize);
+  lockSizeRef.current = lockSize;
   const lastLayoutRef = useRef<{
     availW: number;
     availH: number;
@@ -44,6 +49,7 @@ export function useFitText({
 
   const recompute = useCallback(
     (force = false) => {
+      if (lockSizeRef.current) return;
       const container = containerRef.current;
       const measure = measureRef.current;
       if (!container || !measure) return;
@@ -67,6 +73,10 @@ export function useFitText({
         return;
       }
 
+      const startedAt =
+        typeof performance !== "undefined" && typeof performance.now === "function"
+          ? performance.now()
+          : 0;
       lastLayoutRef.current = { availW, availH, textKey, safeMin, safeMax };
 
       // Check minimum size first
@@ -105,18 +115,27 @@ export function useFitText({
           ? prev
           : { fontSizePx: clampedBest, fitsAtMin: true },
       );
+      if (startedAt > 0 && typeof performance !== "undefined") {
+        const dur = performance.now() - startedAt;
+        if (dur >= 16) {
+          logPerfEvent("fittext:recompute", `${availW}x${availH} -> ${clampedBest}px`, dur);
+        }
+      }
     },
     [safeMin, safeMax, textKey],
   );
 
   useIsomorphicLayoutEffect(() => {
-    recompute(true);
+    if (!lockSize) {
+      recompute(false);
+    }
 
     if (typeof window === "undefined") return;
     const container = containerRef.current;
     let rafId: number | null = null;
 
     const scheduleRecompute = (force = false) => {
+      if (lockSizeRef.current) return;
       if (rafId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafId);
         rafId = null;
@@ -164,7 +183,7 @@ export function useFitText({
       }
       vv?.removeEventListener("resize", onViewportOrFullscreen);
     };
-  }, [recompute]);
+  }, [recompute, lockSize]);
 
   const clampedFontPx = Math.max(safeMin, Math.min(safeMax, state.fontSizePx));
 

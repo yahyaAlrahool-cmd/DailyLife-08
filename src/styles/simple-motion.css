@@ -189,6 +189,15 @@
   will-change: transform;
 }
 
+.dh-helper-dock {
+  touch-action: none;
+  user-select: none;
+}
+
+.dh-helper-dock[data-dragging="true"] {
+  will-change: transform;
+}
+
 /* Reduced motion: system OR manual Settings override */
 @media (prefers-reduced-motion: reduce) {
   .dh-simple *,

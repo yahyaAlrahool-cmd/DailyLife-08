@@ -13,7 +13,7 @@ import {
   localSimpleStore,
   readSnapshotSync,
 } from "@/lib/simple/store/local";
-import type { SimpleStore } from "@/lib/simple/store/types";
+import type { RecordMistakeInput, SimpleStore } from "@/lib/simple/store/types";
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -107,6 +107,15 @@ export function useSimpleStoreActions(store: SimpleStore = localSimpleStore) {
     [store],
   );
 
+  const recordMistake = useCallback(
+    (input: RecordMistakeInput) => store.recordMistake(input),
+    [store],
+  );
+
+  const removeMistake = useCallback((id: string) => store.removeMistake(id), [store]);
+
+  const clearMistakes = useCallback(() => store.clearMistakes(), [store]);
+
   const resetAll = useCallback(() => store.resetAll(), [store]);
 
   return useMemo(
@@ -119,6 +128,9 @@ export function useSimpleStoreActions(store: SimpleStore = localSimpleStore) {
       saveStageState,
       saveReport,
       updateGrammar,
+      recordMistake,
+      removeMistake,
+      clearMistakes,
       resetAll,
     }),
     [
@@ -130,6 +142,9 @@ export function useSimpleStoreActions(store: SimpleStore = localSimpleStore) {
       saveStageState,
       saveReport,
       updateGrammar,
+      recordMistake,
+      removeMistake,
+      clearMistakes,
       resetAll,
     ],
   );
@@ -156,5 +171,6 @@ export function useSimpleStore(store: SimpleStore = localSimpleStore) {
     stageStates: snapshot.stageStates,
     reports: snapshot.reports,
     grammar: snapshot.grammar,
+    mistakes: snapshot.mistakes,
   };
 }
