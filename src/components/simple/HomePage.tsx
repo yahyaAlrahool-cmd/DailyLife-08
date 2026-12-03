@@ -13,11 +13,23 @@ import {
   getGreetingTimeSlot,
 } from "@/lib/simple/plan";
 import type { StoryPart } from "@/lib/simple/schemas";
-import { useSimpleStore } from "@/lib/simple/store/useSimpleStore";
+import {
+  shallowEqual,
+  useSimpleStoreActions,
+  useSimpleStoreSelector,
+} from "@/lib/simple/store/useSimpleStore";
 import { SimpleConfirmDialog } from "@/components/simple/SimpleConfirmDialog";
 
 export function HomePage() {
-  const { settings, progress, stageStates, updateSettings, saveStageState } = useSimpleStore();
+  const { settings, progress, activeSession } = useSimpleStoreSelector(
+    (s) => ({
+      settings: s.settings,
+      progress: s.progress,
+      activeSession: s.stageStates[s.progress.activeStageId],
+    }),
+    shallowEqual,
+  );
+  const { updateSettings, saveStageState } = useSimpleStoreActions();
   const navigate = useNavigate();
   const [customOpen, setCustomOpen] = useState(
     !DAILY_GOAL_PRESETS.includes(settings.dailyGoalMinutes as (typeof DAILY_GOAL_PRESETS)[number]),
@@ -50,7 +62,6 @@ export function HomePage() {
         : pickUi(UI_STRINGS.home.greetingEvening, lang);
 
   const stagesToday = computeStagesToday(settings.dailyGoalMinutes);
-  const activeSession = stageStates[progress.activeStageId];
   const resumeSummary = describeStageResume(activeSession, activePart, lang);
 
   function selectGoal(minutes: number) {

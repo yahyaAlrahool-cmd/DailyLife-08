@@ -1,4 +1,11 @@
-import { createContext, useContext, useEffect, type DependencyList } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useSyncExternalStore,
+  type DependencyList,
+  type ReactNode,
+} from "react";
 
 export interface SessionFooterState {
   backLabel?: string;
@@ -12,8 +19,47 @@ export interface SessionFooterState {
   totalPages?: number;
   onJumpPage?: ((index: number) => void) | null;
   centerStat?: string | null;
+  centerStatNode?: ReactNode;
   typingInProgress?: boolean;
   modalOpen?: boolean;
+}
+
+export interface SessionFooterStore {
+  getSnapshot: () => SessionFooterState;
+  setFooterState: (state: SessionFooterState) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+export function createSessionFooterStore(
+  initialState: SessionFooterState = {},
+): SessionFooterStore {
+  let current: SessionFooterState = initialState;
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => current,
+    setFooterState: (next: SessionFooterState) => {
+      current = next;
+      listeners.forEach((cb) => cb());
+    },
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+const EMPTY_FOOTER_STATE: SessionFooterState = {};
+const NOOP_SUBSCRIBE = () => () => {};
+const GET_EMPTY_SNAPSHOT = () => EMPTY_FOOTER_STATE;
+
+export function useSessionFooterSnapshot(store?: SessionFooterStore): SessionFooterState {
+  return useSyncExternalStore(
+    store ? store.subscribe : NOOP_SUBSCRIBE,
+    store ? store.getSnapshot : GET_EMPTY_SNAPSHOT,
+    store ? store.getSnapshot : GET_EMPTY_SNAPSHOT,
+  );
 }
 
 const SessionWorkspaceContext = createContext<{

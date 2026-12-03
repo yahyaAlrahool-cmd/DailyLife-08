@@ -2,7 +2,12 @@ import { z } from "zod";
 import type { AuthChangeEvent, Session } from "@supabase/supabase-js";
 
 export const emailSchema = z.string().trim().email().max(254);
-export const passwordSchema = z.string().min(8).max(128).regex(/[A-Za-z]/).regex(/\d/);
+export const passwordSchema = z
+  .string()
+  .min(8)
+  .max(128)
+  .regex(/[A-Za-z]/)
+  .regex(/\d/);
 
 export const PASSWORD_MIN = 8;
 
@@ -42,7 +47,8 @@ export function safeRedirect(value?: string): string {
 export function friendlyAuthError(message: string): string {
   const m = message.toLowerCase();
   if (m.includes("invalid login")) return "That email and password don't match. Try again.";
-  if (m.includes("email not confirmed")) return "Please confirm your email first — check your inbox.";
+  if (m.includes("email not confirmed"))
+    return "Please confirm your email first — check your inbox.";
   if (m.includes("email address is not allowed")) {
     return "Use an email address that can receive your confirmation link. Placeholder or mistyped domains aren’t accepted.";
   }

@@ -1,10 +1,14 @@
+import { Suspense, lazy } from "react";
 import { createFileRoute } from "@tanstack/react-router";
-import { NotesPage } from "@/components/notes/NotesPage";
-import { notesFeedOptions } from "@/services/notesFeed";
 import { LoadingRecords, RecordsError, MissingRecords } from "@/components/data/QueryStates";
+
+const NotesPage = lazy(() =>
+  import("@/components/notes/NotesPage").then((m) => ({ default: m.NotesPage })),
+);
 
 export const Route = createFileRoute("/_authenticated/notes")({
   loader: async ({ context }) => {
+    const { notesFeedOptions } = await import("@/services/notesFeed");
     await context.queryClient.ensureQueryData(notesFeedOptions(context.user.id));
   },
   pendingComponent: LoadingRecords,
@@ -20,5 +24,9 @@ export const Route = createFileRoute("/_authenticated/notes")({
       { name: "twitter:card", content: "summary_large_image" },
     ],
   }),
-  component: NotesPage,
+  component: () => (
+    <Suspense fallback={<LoadingRecords />}>
+      <NotesPage />
+    </Suspense>
+  ),
 });

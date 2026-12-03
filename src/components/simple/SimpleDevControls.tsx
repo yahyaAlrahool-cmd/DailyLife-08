@@ -23,6 +23,42 @@ export function SimpleDevControls({
   stageId?: string;
   onJumpToStep?: (step: number) => void;
 }) {
+  const [open, setOpen] = useState(false);
+
+  if (!import.meta.env.DEV) return null;
+
+  return (
+    <section
+      aria-label="DEV ONLY Simple Mode controls"
+      className="dh-simple-card space-y-3 border-dashed border-[#2fd37a]/40 p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-2 font-mono text-xs font-semibold text-[#2fd37a]">
+          <Wrench className="size-3.5" aria-hidden="true" />
+          DEV ONLY · Simple Mode
+        </span>
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          className="dh-simple-btn dh-simple-btn-surface min-h-[34px] px-3 text-xs"
+        >
+          {open ? "Hide DEV Tools" : "Open DEV Tools"}
+        </button>
+      </div>
+
+      {open && <SimpleDevPanelBody stageId={stageId} onJumpToStep={onJumpToStep} />}
+    </section>
+  );
+}
+
+function SimpleDevPanelBody({
+  stageId,
+  onJumpToStep,
+}: {
+  stageId?: string | undefined;
+  onJumpToStep?: ((step: number) => void) | undefined;
+}) {
   const { settings, progress, updateSettings, updateProgress, resetAll } = useSimpleStore();
   const [minutesInput, setMinutesInput] = useState(String(settings.dailyGoalMinutes));
   const [stepInput, setStepInput] = useState("1");
@@ -88,23 +124,15 @@ export function SimpleDevControls({
     return () => clearInterval(id);
   }, [stopwatchRunning]);
 
-  if (!import.meta.env.DEV) return null;
-
   const appElapsedMs = telemetry?.elapsedMs ?? 0;
   const driftPct =
     stopwatchMs >= 500 ? (((appElapsedMs - stopwatchMs) / stopwatchMs) * 100).toFixed(1) : "0.0";
 
   return (
-    <section
-      aria-label="DEV ONLY Simple Mode controls"
-      className="dh-simple-card space-y-3 border-dashed border-[#2fd37a]/40 p-4"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-2 font-mono text-xs font-semibold text-[#2fd37a]">
-          <Wrench className="size-3.5" aria-hidden="true" />
-          DEV ONLY · Simple Mode · Build {buildStamp}
-        </span>
-        <span className="font-mono text-xs text-[#a8a2a3]">
+    <div className="space-y-3 pt-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs text-[#a8a2a3]">
+        <span>Build {buildStamp}</span>
+        <span>
           Stage {progress.currentStageNumber} · {settings.dailyGoalMinutes}m/day
         </span>
       </div>
@@ -332,6 +360,6 @@ export function SimpleDevControls({
           {status}
         </p>
       )}
-    </section>
+    </div>
   );
 }

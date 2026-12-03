@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { StorySentence } from "@/lib/simple/schemas";
 import { audioManager } from "@/lib/simple/audio/audio-manager";
-import { resolveMediaUrl } from "@/lib/simple/data";
+import { resolveMediaUrl } from "@/lib/simple/media-and-mock";
 import {
   PAUSE_BETWEEN_SENTENCES_MS,
   estimateSentenceDurationMs,
@@ -56,6 +56,14 @@ export interface SubtitlePlayerSnapshot {
   warning: string | null;
   usingRealAudio: boolean;
   audioUnavailable: boolean;
+}
+
+export interface SubtitleTimeSnapshot {
+  activeIndex: number;
+  elapsedMs: number;
+  totalMs: number;
+  totalDurationSec: number;
+  progressRatio: number;
 }
 
 export interface PlaybackTelemetrySnapshot {
@@ -147,6 +155,10 @@ export class SubtitlePlayerController {
   private readonly onSentenceChange?: (index: number, total: number) => void;
   private readonly onAudioUnavailable?: (reason: string) => void;
   private listeners = new Set<() => void>();
+  private structuralListeners = new Set<() => void>();
+  private timeListeners = new Set<() => void>();
+  private cachedStructuralSnapshot: SubtitlePlayerSnapshot | null = null;
+  private cachedTimeSnapshot: SubtitleTimeSnapshot | null = null;
 
   constructor(options: SubtitlePlayerOptions) {
     this.sentences = options.sentences;
@@ -365,12 +377,71 @@ export class SubtitlePlayerController {
     };
   }
 
+  getStructuralSnapshot = (): SubtitlePlayerSnapshot => {
+    const next = this.getSnapshot();
+    const prev = this.cachedStructuralSnapshot;
+    if (
+      prev &&
+      prev.status === next.status &&
+      prev.activeIndex === next.activeIndex &&
+      prev.warning === next.warning &&
+      prev.usingRealAudio === next.usingRealAudio &&
+      prev.audioUnavailable === next.audioUnavailable &&
+      prev.totalDurationSec === next.totalDurationSec &&
+      prev.timedSentences.length === next.timedSentences.length
+    ) {
+      return prev;
+    }
+    this.cachedStructuralSnapshot = next;
+    return next;
+  };
+
+  getTimeSnapshot = (): SubtitleTimeSnapshot => {
+    const { totalMs, totalDurationSec, elapsedMs } = this.computeTimeline();
+    const activeIndex = clampIndex(this.activeIndex, this.sentences.length);
+    const progressRatio = totalMs > 0 ? Math.min(1, Math.max(0, elapsedMs / totalMs)) : 0;
+    const prev = this.cachedTimeSnapshot;
+    if (
+      prev &&
+      prev.activeIndex === activeIndex &&
+      prev.elapsedMs === elapsedMs &&
+      prev.totalMs === totalMs &&
+      prev.totalDurationSec === totalDurationSec &&
+      prev.progressRatio === progressRatio
+    ) {
+      return prev;
+    }
+    const next: SubtitleTimeSnapshot = {
+      activeIndex,
+      elapsedMs,
+      totalMs,
+      totalDurationSec,
+      progressRatio,
+    };
+    this.cachedTimeSnapshot = next;
+    return next;
+  };
+
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   }
+
+  subscribeStructural = (listener: () => void): (() => void) => {
+    this.structuralListeners.add(listener);
+    return () => {
+      this.structuralListeners.delete(listener);
+    };
+  };
+
+  subscribeTime = (listener: () => void): (() => void) => {
+    this.timeListeners.add(listener);
+    return () => {
+      this.timeListeners.delete(listener);
+    };
+  };
 
   private emit(): void {
     const { elapsedMs, totalMs } = this.computeTimeline();
@@ -382,6 +453,17 @@ export class SubtitlePlayerController {
       activeIndex: clampIndex(this.activeIndex, this.sentences.length),
       sentenceCount: this.sentences.length,
     });
+    if (this.structuralListeners.size > 0) {
+      const prevStructural = this.cachedStructuralSnapshot;
+      const nextStructural = this.getStructuralSnapshot();
+      if (nextStructural !== prevStructural) {
+        this.structuralListeners.forEach((cb) => cb());
+      }
+    }
+    if (this.timeListeners.size > 0) {
+      this.cachedTimeSnapshot = null;
+      this.timeListeners.forEach((cb) => cb());
+    }
     this.listeners.forEach((cb) => cb());
   }
 
@@ -839,8 +921,18 @@ export class SubtitlePlayerController {
     this.cancelSpeech();
     this.teardownAudio();
     this.listeners.clear();
+    this.structuralListeners.clear();
+    this.timeListeners.clear();
     publishTelemetry(null);
   }
+}
+
+export function useSubtitleElapsed(controller: SubtitlePlayerController): SubtitleTimeSnapshot {
+  return useSyncExternalStore(
+    controller.subscribeTime,
+    controller.getTimeSnapshot,
+    controller.getTimeSnapshot,
+  );
 }
 
 export function useSubtitlePlayer(options: {
@@ -850,9 +942,11 @@ export function useSubtitlePlayer(options: {
   rate: number;
   initialIndex?: number;
   paused?: boolean;
+  trackElapsed?: boolean;
   onSentenceChange?: (index: number, total: number) => void;
   onAudioUnavailable?: (reason: string) => void;
 }) {
+  const trackElapsed = options.trackElapsed ?? true;
   const onSentenceChangeRef = useRef(options.onSentenceChange);
   onSentenceChangeRef.current = options.onSentenceChange;
   const onAudioUnavailableRef = useRef(options.onAudioUnavailable);
@@ -872,19 +966,25 @@ export function useSubtitlePlayer(options: {
     [options.sentences, options.audioUrl, options.explicitDurationSec],
   );
 
-  const [snapshot, setSnapshot] = useState<SubtitlePlayerSnapshot>(() => controller.getSnapshot());
+  const [snapshot, setSnapshot] = useState<SubtitlePlayerSnapshot>(() =>
+    trackElapsed ? controller.getSnapshot() : controller.getStructuralSnapshot(),
+  );
 
   useEffect(() => {
     controller.revive();
-    setSnapshot(controller.getSnapshot());
-    const unsub = controller.subscribe(() => {
-      setSnapshot(controller.getSnapshot());
-    });
+    setSnapshot(trackElapsed ? controller.getSnapshot() : controller.getStructuralSnapshot());
+    const unsub = trackElapsed
+      ? controller.subscribe(() => {
+          setSnapshot(controller.getSnapshot());
+        })
+      : controller.subscribeStructural(() => {
+          setSnapshot(controller.getStructuralSnapshot());
+        });
     return () => {
       unsub();
       controller.destroy();
     };
-  }, [controller]);
+  }, [controller, trackElapsed]);
 
   useEffect(() => {
     controller.setRate(options.rate);
@@ -911,5 +1011,6 @@ export function useSubtitlePlayer(options: {
   return {
     ...snapshot,
     ...actions,
+    controller,
   };
 }

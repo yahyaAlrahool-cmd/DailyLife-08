@@ -1,4 +1,4 @@
-import { forwardRef, type ReactNode } from "react";
+import { forwardRef, useEffect, type ReactNode } from "react";
 
 interface StageRootProps {
   children: ReactNode;
@@ -10,6 +10,19 @@ export const StageRoot = forwardRef<HTMLDivElement, StageRootProps>(function Sta
   { children, reduceMotion = false, className = "" },
   ref,
 ) {
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const syncVisibility = () => {
+      document.documentElement.toggleAttribute("data-tab-hidden", document.hidden);
+    };
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+      document.documentElement.removeAttribute("data-tab-hidden");
+    };
+  }, []);
+
   return (
     <div
       ref={ref}

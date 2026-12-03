@@ -1,9 +1,8 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
-import { requestPasswordReset } from "@/services/auth";
 import { AuthLayout, Field, FormError } from "@/components/auth/AuthLayout";
-import { friendlyAuthError, validateEmail } from "@/lib/auth";
+import { friendlyAuthError, validateEmail } from "@/lib/auth-validators";
 
 export const Route = createFileRoute("/forgot-password")({
   head: () => ({
@@ -34,6 +33,7 @@ function ForgotPassword() {
     if (v) return;
     setBusy(true);
     try {
+      const { requestPasswordReset } = await import("@/services/auth");
       const { error } = await requestPasswordReset(email);
       if (error) return setFormError(friendlyAuthError(error.message));
       setSent(true);

@@ -19,9 +19,13 @@ export default defineConfig({
     build: {
       rollupOptions: {
         output: {
-          manualChunks(id) {
-            if (!id.includes("/node_modules/")) return;
-            if (id.includes("/react-dom/") || id.includes("/react/") || id.includes("/scheduler/")) {
+          manualChunks(id): string | undefined {
+            if (!id.includes("/node_modules/")) return undefined;
+            if (
+              id.includes("/react-dom/") ||
+              id.includes("/react/") ||
+              id.includes("/scheduler/")
+            ) {
               return "vendor-react";
             }
             if (id.includes("/@tanstack/")) {
@@ -42,6 +46,7 @@ export default defineConfig({
             if (id.includes("/zod/")) {
               return "vendor-zod";
             }
+            return undefined;
           },
         },
       },

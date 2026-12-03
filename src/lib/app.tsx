@@ -218,7 +218,9 @@ export function Chip({
         ? "bg-primary-soft text-brand-text"
         : "border text-muted-foreground";
   return (
-    <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${t}`}>
+    <span
+      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${t}`}
+    >
       {children}
     </span>
   );
@@ -234,7 +236,11 @@ export function Tabs<T extends string>({
   items: readonly T[];
 }) {
   return (
-    <div role="group" aria-label="View" className="inline-flex flex-wrap rounded-md border bg-surface p-1">
+    <div
+      role="group"
+      aria-label="View"
+      className="inline-flex flex-wrap rounded-md border bg-surface p-1"
+    >
       {items.map((i) => (
         <Button
           variant="unstyled"
@@ -243,7 +249,9 @@ export function Tabs<T extends string>({
           aria-pressed={value === i}
           onClick={() => onChange(i)}
           className={`min-h-11 rounded-sm px-3.5 text-sm font-semibold transition ${
-            value === i ? "bg-elevated text-foreground shadow-soft" : "text-muted-foreground hover:text-foreground"
+            value === i
+              ? "bg-elevated text-foreground shadow-soft"
+              : "text-muted-foreground hover:text-foreground"
           }`}
         >
           {i}
@@ -265,7 +273,13 @@ export function QuickTranslate({ ar }: { ar: string }) {
       onClick={() => setOpen((o) => !o)}
       className="btn btn-ghost min-h-11 max-w-full px-3 text-sm"
     >
-      {open ? <span dir="rtl" className="font-semibold text-brand-text">{ar}</span> : "Quick translate"}
+      {open ? (
+        <span dir="rtl" className="font-semibold text-brand-text">
+          {ar}
+        </span>
+      ) : (
+        "Quick translate"
+      )}
     </Button>
   );
 }

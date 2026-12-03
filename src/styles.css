@@ -118,7 +118,9 @@
 @utility btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem;
   min-height: 2.75rem; padding: 0 1.25rem; border-radius: var(--radius-md);
-  font-weight: 600; font-size: 0.9375rem; transition: all 0.18s ease; cursor: pointer;
+  font-weight: 600; font-size: 0.9375rem;
+  transition: transform 0.18s ease, opacity 0.18s ease, background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+  cursor: pointer;
   &:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
   &:disabled { opacity: 0.45; pointer-events: none; }
   &:active { transform: translateY(1px); }
@@ -151,8 +153,7 @@
   box-shadow: var(--shadow-card-v);
 }
 @utility glass {
-  background: color-mix(in oklab, var(--background) 78%, transparent);
-  backdrop-filter: blur(14px) saturate(1.4);
+  background: color-mix(in oklab, var(--background) 96%, transparent);
 }
 @utility eyebrow {
   font-family: var(--font-mono); font-size: 0.75rem; letter-spacing: 0;

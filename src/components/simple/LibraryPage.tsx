@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { loadCatalog, resolveMediaUrl } from "@/lib/simple/data";
+import { loadCatalog } from "@/lib/simple/data";
+import { resolveMediaUrl } from "@/lib/simple/media-and-mock";
 import type { CatalogItem } from "@/lib/simple/schemas";
-import { useSimpleStore } from "@/lib/simple/store/useSimpleStore";
+import { shallowEqual, useSimpleStoreSelector } from "@/lib/simple/store/useSimpleStore";
 import { UI_STRINGS, pickUi } from "@/content/simple/ui-strings";
 
 type LibraryFilter = "All" | "A1" | "A2" | "B1" | "B2" | "other";
+const LIBRARY_PAGE_SIZE = 24;
 
 const COVER_PALETTES = [
   { bg: "#10332e", hill: "#18463e" },
@@ -29,10 +31,16 @@ export function filterCatalogItems(
 }
 
 export function LibraryPage() {
-  const { progress, settings } = useSimpleStore();
-  const lang = settings.uiLang;
+  const { uiLang: lang, completedStageIds } = useSimpleStoreSelector(
+    (s) => ({
+      uiLang: s.settings.uiLang,
+      completedStageIds: s.progress.completedStageIds,
+    }),
+    shallowEqual,
+  );
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
   const [filter, setFilter] = useState<LibraryFilter>("All");
+  const [visibleLimit, setVisibleLimit] = useState(LIBRARY_PAGE_SIZE);
 
   useEffect(() => {
     let active = true;
@@ -45,11 +53,12 @@ export function LibraryPage() {
   }, []);
 
   const visibleItems = useMemo(() => filterCatalogItems(catalog, filter), [catalog, filter]);
-
-  const completedSet = useMemo(
-    () => new Set(progress.completedStageIds),
-    [progress.completedStageIds],
+  const pagedItems = useMemo(
+    () => visibleItems.slice(0, visibleLimit),
+    [visibleItems, visibleLimit],
   );
+
+  const completedSet = useMemo(() => new Set(completedStageIds), [completedStageIds]);
 
   return (
     <div className="dh-fade-up space-y-6">
@@ -60,7 +69,10 @@ export function LibraryPage() {
             type="button"
             dir={lvl === "All" && lang === "ar" ? "rtl" : "ltr"}
             data-active={filter === lvl}
-            onClick={() => setFilter(lvl)}
+            onClick={() => {
+              setFilter(lvl);
+              setVisibleLimit(LIBRARY_PAGE_SIZE);
+            }}
             className="dh-simple-pill min-h-[40px] px-4 text-xs"
           >
             {lvl === "All" ? pickUi(UI_STRINGS.words.all, lang) : lvl}
@@ -70,7 +82,10 @@ export function LibraryPage() {
           type="button"
           dir={lang === "ar" ? "rtl" : "ltr"}
           data-active={filter === "other"}
-          onClick={() => setFilter("other")}
+          onClick={() => {
+            setFilter("other");
+            setVisibleLimit(LIBRARY_PAGE_SIZE);
+          }}
           className="dh-simple-pill min-h-[40px] px-4 text-xs"
         >
           {pickUi(UI_STRINGS.library.otherTab, lang)}
@@ -88,86 +103,102 @@ export function LibraryPage() {
           No items match this filter yet.
         </div>
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {visibleItems.map((item, idx) => {
-            const palette = COVER_PALETTES[idx % COVER_PALETTES.length]!;
-            const coverSrc = resolveMediaUrl(item.coverUrl);
-            const doneCount = item.parts.filter((p) => completedSet.has(p)).length;
-            const totalParts = Math.max(1, item.parts.length);
-            const pct = Math.round((doneCount / totalParts) * 100);
+        <>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {pagedItems.map((item, idx) => {
+              const palette = COVER_PALETTES[idx % COVER_PALETTES.length]!;
+              const coverSrc = resolveMediaUrl(item.coverUrl);
+              const doneCount = item.parts.filter((p) => completedSet.has(p)).length;
+              const totalParts = Math.max(1, item.parts.length);
+              const pct = Math.round((doneCount / totalParts) * 100);
 
-            return (
-              <Link
-                key={item.id}
-                to="/library/$storyId"
-                params={{ storyId: item.id }}
-                className="group relative flex aspect-[16/10] flex-col justify-between overflow-hidden rounded-[20px] border border-[#2b2728] p-5 transition-transform hover:scale-[1.01]"
-                style={{ backgroundColor: palette.bg }}
-              >
-                {coverSrc ? (
-                  <img
-                    src={coverSrc}
-                    alt=""
-                    aria-hidden="true"
-                    className="absolute inset-0 h-full w-full object-cover"
-                    decoding="async"
-                  />
-                ) : (
-                  <div className="pointer-events-none absolute inset-0" aria-hidden="true">
-                    <div
-                      className="mx-auto mt-6 size-28 rounded-full opacity-90"
-                      style={{
-                        background:
-                          "linear-gradient(180deg, rgba(255,180,84,0.85), rgba(255,180,84,0.18))",
-                      }}
+              return (
+                <Link
+                  key={item.id}
+                  to="/library/$storyId"
+                  params={{ storyId: item.id }}
+                  className="group relative flex aspect-[16/10] flex-col justify-between overflow-hidden rounded-[20px] border border-[#2b2728] p-5 transition-transform hover:scale-[1.01]"
+                  style={{ backgroundColor: palette.bg }}
+                >
+                  {coverSrc ? (
+                    <img
+                      src={coverSrc}
+                      alt=""
+                      aria-hidden="true"
+                      width={640}
+                      height={400}
+                      loading="lazy"
+                      decoding="async"
+                      className="absolute inset-0 h-full w-full object-cover"
                     />
+                  ) : (
+                    <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+                      <div
+                        className="mx-auto mt-6 size-28 rounded-full opacity-90"
+                        style={{
+                          background:
+                            "linear-gradient(180deg, rgba(255,180,84,0.85), rgba(255,180,84,0.18))",
+                        }}
+                      />
+                      <div
+                        className="absolute inset-x-0 bottom-0 h-20 rounded-t-[100%]"
+                        style={{ backgroundColor: palette.hill }}
+                      />
+                    </div>
+                  )}
+
+                  {/* Dark gradient scrim for crisp AA legibility */}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0"
+                    style={{
+                      background:
+                        "linear-gradient(180deg, rgba(15, 13, 14, 0.35), rgba(15, 13, 14, 0.82))",
+                    }}
+                  />
+
+                  <div className="relative z-10 flex items-center justify-between gap-2">
+                    <span className="rounded-full bg-[#0f0d0e]/75 px-3 py-1 text-xs font-bold text-[#2fd37a]">
+                      {item.level ?? item.type.toUpperCase()}
+                    </span>
+                    {item.series && (
+                      <span className="text-[11px] font-medium text-[#a8a2a3]">{item.series}</span>
+                    )}
+                  </div>
+
+                  <div className="relative z-10 space-y-1">
+                    <h2 className="text-xl font-extrabold text-[#f4f1f0] group-hover:text-[#2fd37a]">
+                      {item.title}
+                    </h2>
+                    <p className="text-xs text-[#a8a2a3]">
+                      Listen · Read · Type · {item.parts.length}{" "}
+                      {item.parts.length === 1 ? "part" : "parts"}
+                    </p>
+                  </div>
+
+                  {/* Bottom progress hairline */}
+                  <div className="absolute inset-x-0 bottom-0 z-10 h-1 bg-black/35">
                     <div
-                      className="absolute inset-x-0 bottom-0 h-20 rounded-t-[100%]"
-                      style={{ backgroundColor: palette.hill }}
+                      className="dh-progress-fill h-full w-full bg-[#2fd37a]"
+                      style={{ transform: `scaleX(${Math.max(0.02, pct / 100)})` }}
                     />
                   </div>
-                )}
+                </Link>
+              );
+            })}
+          </div>
 
-                {/* Dark gradient scrim for crisp AA legibility */}
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0"
-                  style={{
-                    background:
-                      "linear-gradient(180deg, rgba(15, 13, 14, 0.35), rgba(15, 13, 14, 0.82))",
-                  }}
-                />
-
-                <div className="relative z-10 flex items-center justify-between gap-2">
-                  <span className="rounded-full bg-[#0f0d0e]/75 px-3 py-1 text-xs font-bold text-[#2fd37a]">
-                    {item.level ?? item.type.toUpperCase()}
-                  </span>
-                  {item.series && (
-                    <span className="text-[11px] font-medium text-[#a8a2a3]">{item.series}</span>
-                  )}
-                </div>
-
-                <div className="relative z-10 space-y-1">
-                  <h2 className="text-xl font-extrabold text-[#f4f1f0] group-hover:text-[#2fd37a]">
-                    {item.title}
-                  </h2>
-                  <p className="text-xs text-[#a8a2a3]">
-                    Listen · Read · Type · {item.parts.length}{" "}
-                    {item.parts.length === 1 ? "part" : "parts"}
-                  </p>
-                </div>
-
-                {/* Bottom progress hairline */}
-                <div className="absolute inset-x-0 bottom-0 z-10 h-1 bg-black/35">
-                  <div
-                    className="dh-progress-fill h-full w-full bg-[#2fd37a]"
-                    style={{ transform: `scaleX(${Math.max(0.02, pct / 100)})` }}
-                  />
-                </div>
-              </Link>
-            );
-          })}
-        </div>
+          {visibleItems.length > visibleLimit && (
+            <button
+              type="button"
+              dir={lang === "ar" ? "rtl" : "ltr"}
+              onClick={() => setVisibleLimit((v) => v + LIBRARY_PAGE_SIZE)}
+              className="dh-simple-btn dh-simple-btn-surface"
+            >
+              {pickUi(UI_STRINGS.words.loadMore, lang)} ({visibleItems.length - visibleLimit})
+            </button>
+          )}
+        </>
       )}
 
       <p className="text-xs text-[#a8a2a3]">

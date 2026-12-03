@@ -13,9 +13,9 @@ import {
 } from "lucide-react";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { UI_STRINGS, pickUi } from "@/content/simple/ui-strings";
-import { isUsingMockData, subscribeMockDataFlag } from "@/lib/simple/data";
+import { isUsingMockData, subscribeMockDataFlag } from "@/lib/simple/media-and-mock";
 import { audioManager } from "@/lib/simple/audio/audio-manager";
-import { useSimpleStore } from "@/lib/simple/store/useSimpleStore";
+import { shallowEqual, useSimpleStoreSelector } from "@/lib/simple/store/useSimpleStore";
 
 type NavEntry = {
   to: string;
@@ -54,7 +54,18 @@ function preloadRouteChunk(to: string): void {
 }
 
 export function SimpleShell({ children }: { children: ReactNode }) {
-  const { settings, progress } = useSimpleStore();
+  const {
+    uiLang: lang,
+    reduceMotion,
+    streakDays,
+  } = useSimpleStoreSelector(
+    (s) => ({
+      uiLang: s.settings.uiLang,
+      reduceMotion: s.settings.reduceMotion,
+      streakDays: s.progress.streakDays,
+    }),
+    shallowEqual,
+  );
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const navigate = useNavigate();
   const [moreOpen, setMoreOpen] = useState(false);
@@ -63,6 +74,19 @@ export function SimpleShell({ children }: { children: ReactNode }) {
   useEffect(() => {
     setMockBanner(isUsingMockData());
     return subscribeMockDataFlag(() => setMockBanner(true));
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const syncVisibility = () => {
+      document.documentElement.toggleAttribute("data-tab-hidden", document.hidden);
+    };
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+      document.documentElement.removeAttribute("data-tab-hidden");
+    };
   }, []);
 
   const prevPathnameRef = useRef(pathname);
@@ -75,7 +99,6 @@ export function SimpleShell({ children }: { children: ReactNode }) {
     }
   }, [pathname]);
 
-  const lang = settings.uiLang;
   const isMenuRtl = lang === "ar";
 
   function handleNavClick(e: React.MouseEvent<HTMLAnchorElement>, to: string) {
@@ -89,7 +112,7 @@ export function SimpleShell({ children }: { children: ReactNode }) {
   return (
     <div
       className="dh-simple flex min-h-dvh flex-col lg:grid lg:grid-cols-[236px_1fr]"
-      data-reduce-motion={settings.reduceMotion ? "true" : "false"}
+      data-reduce-motion={reduceMotion ? "true" : "false"}
     >
       {/* Desktop Left Sidebar */}
       <aside
@@ -145,7 +168,7 @@ export function SimpleShell({ children }: { children: ReactNode }) {
               {pickUi(UI_STRINGS.nav.streak, lang)}
             </span>
             <span className="dh-simple-tabular font-semibold text-[#f4f1f0]">
-              {progress.streakDays} {pickUi(UI_STRINGS.nav.days, lang)}
+              {streakDays} {pickUi(UI_STRINGS.nav.days, lang)}
             </span>
           </div>
         </div>
@@ -168,7 +191,7 @@ export function SimpleShell({ children }: { children: ReactNode }) {
       <nav
         dir={isMenuRtl ? "rtl" : "ltr"}
         aria-label="Mobile navigation"
-        className="fixed inset-x-0 bottom-0 z-40 border-t border-[#2b2728] bg-[#0f0d0e]/95 backdrop-blur-md lg:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 border-t border-[#2b2728] bg-[#0f0d0e] lg:hidden"
       >
         <div className="grid grid-cols-5 items-center pb-[env(safe-area-inset-bottom)]">
           {MOBILE_TABS.map((item) => {

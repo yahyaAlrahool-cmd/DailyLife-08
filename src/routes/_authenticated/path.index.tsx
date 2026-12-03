@@ -9,9 +9,8 @@ const PathDashboard = lazy(() =>
 
 export const Route = createFileRoute("/_authenticated/path/")({
   loader: async ({ context }) => {
-    const { isLearningPathEnabled, learningPathQueryOptions } = await import(
-      "@/services/learningPath"
-    );
+    const { isLearningPathEnabled, learningPathQueryOptions } =
+      await import("@/services/learningPath");
     const enabled = isLearningPathEnabled();
     if (enabled) {
       await context.queryClient.ensureQueryData(learningPathQueryOptions());

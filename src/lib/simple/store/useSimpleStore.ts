@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   GrammarProgressState,
   MyWordRecord,
@@ -17,16 +17,55 @@ import type { SimpleStore } from "@/lib/simple/store/types";
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
-export function useSimpleStore(store: SimpleStore = localSimpleStore) {
-  const [snapshot, setSnapshot] = useState<SimpleStoreSnapshot>(() => createDefaultSnapshot());
+export function shallowEqual<T>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {
+    return false;
+  }
+  const keysA = Object.keys(a as Record<string, unknown>);
+  const keysB = Object.keys(b as Record<string, unknown>);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (
+      !Object.prototype.hasOwnProperty.call(b, key) ||
+      !Object.is((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function useSimpleStoreSelector<T>(
+  selector: (snapshot: SimpleStoreSnapshot) => T,
+  isEqual: (a: T, b: T) => boolean = Object.is,
+  store: SimpleStore = localSimpleStore,
+): T {
+  const selectorRef = useRef(selector);
+  selectorRef.current = selector;
+  const isEqualRef = useRef(isEqual);
+  isEqualRef.current = isEqual;
+
+  const [selected, setSelected] = useState<T>(() => selector(createDefaultSnapshot()));
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
 
   useIsomorphicLayoutEffect(() => {
-    setSnapshot(readSnapshotSync());
-    return store.subscribe(() => {
-      setSnapshot(readSnapshotSync());
-    });
+    const applyLatest = () => {
+      const next = selectorRef.current(readSnapshotSync());
+      if (!isEqualRef.current(selectedRef.current, next)) {
+        selectedRef.current = next;
+        setSelected(next);
+      }
+    };
+    applyLatest();
+    return store.subscribe(applyLatest);
   }, [store]);
 
+  return selected;
+}
+
+export function useSimpleStoreActions(store: SimpleStore = localSimpleStore) {
   const updateSettings = useCallback(
     (patch: Partial<SimpleSettings>) => {
       const syncedPatch = { ...patch };
@@ -70,8 +109,46 @@ export function useSimpleStore(store: SimpleStore = localSimpleStore) {
 
   const resetAll = useCallback(() => store.resetAll(), [store]);
 
+  return useMemo(
+    () => ({
+      store,
+      updateSettings,
+      updateProgress,
+      upsertWord,
+      removeWord,
+      saveStageState,
+      saveReport,
+      updateGrammar,
+      resetAll,
+    }),
+    [
+      store,
+      updateSettings,
+      updateProgress,
+      upsertWord,
+      removeWord,
+      saveStageState,
+      saveReport,
+      updateGrammar,
+      resetAll,
+    ],
+  );
+}
+
+export function useSimpleStore(store: SimpleStore = localSimpleStore) {
+  const [snapshot, setSnapshot] = useState<SimpleStoreSnapshot>(() => createDefaultSnapshot());
+
+  useIsomorphicLayoutEffect(() => {
+    setSnapshot(readSnapshotSync());
+    return store.subscribe(() => {
+      setSnapshot(readSnapshotSync());
+    });
+  }, [store]);
+
+  const actions = useSimpleStoreActions(store);
+
   return {
-    store,
+    ...actions,
     snapshot,
     settings: snapshot.settings,
     progress: snapshot.progress,
@@ -79,13 +156,5 @@ export function useSimpleStore(store: SimpleStore = localSimpleStore) {
     stageStates: snapshot.stageStates,
     reports: snapshot.reports,
     grammar: snapshot.grammar,
-    updateSettings,
-    updateProgress,
-    upsertWord,
-    removeWord,
-    saveStageState,
-    saveReport,
-    updateGrammar,
-    resetAll,
   };
 }

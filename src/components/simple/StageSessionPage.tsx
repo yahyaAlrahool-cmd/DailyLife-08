@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { Check } from "lucide-react";
 import { toast } from "sonner";
@@ -21,11 +21,15 @@ import type {
   StoryPart,
   Word350Entry,
 } from "@/lib/simple/schemas";
-import { useSimpleStore } from "@/lib/simple/store/useSimpleStore";
+import {
+  shallowEqual,
+  useSimpleStoreActions,
+  useSimpleStoreSelector,
+} from "@/lib/simple/store/useSimpleStore";
 import { flushSimpleStoreNow } from "@/lib/simple/store/local";
 import { audioManager } from "@/lib/simple/audio/audio-manager";
 import { evaluatePageArrowKey } from "@/lib/simple/navigator-state";
-import { useActiveSessionTimer } from "@/lib/simple/session-timer";
+import { useSessionTimerController, useSessionTimerStatus } from "@/lib/simple/session-timer";
 import {
   enterFullscreenSafely,
   exitFullscreenSafely,
@@ -38,22 +42,63 @@ import { UI_STRINGS, pickUi } from "@/content/simple/ui-strings";
 import { SimpleConfirmDialog } from "@/components/simple/SimpleConfirmDialog";
 import {
   SessionWorkspaceProvider,
-  type SessionFooterState,
+  createSessionFooterStore,
 } from "@/components/simple/SessionWorkspaceContext";
 import { StageRoot } from "@/components/simple/stage/StageRoot";
 import { StageHeader } from "@/components/simple/stage/StageHeader";
 import { StageBody } from "@/components/simple/stage/StageBody";
 import { StageFooter } from "@/components/simple/stage/StageFooter";
-import { StageStep1Listen } from "@/components/simple/stage/StageStep1Listen";
-import { StageStep2Subtitles } from "@/components/simple/stage/StageStep2Subtitles";
-import { StageStep3PickWords } from "@/components/simple/stage/StageStep3PickWords";
-import { StageStep4PracticeWords } from "@/components/simple/stage/StageStep4PracticeWords";
-import { StageStep5ReadAndType } from "@/components/simple/stage/StageStep5ReadAndType";
-import { StageStep6Grammar } from "@/components/simple/stage/StageStep6Grammar";
-import { StageStep7FreeWriting } from "@/components/simple/stage/StageStep7FreeWriting";
-import { StageStep8FreeSpeaking } from "@/components/simple/stage/StageStep8FreeSpeaking";
-import { StageAnalysisCard } from "@/components/simple/stage/StageAnalysisCard";
-import { StageStep9FinalExam } from "@/components/simple/stage/StageStep9FinalExam";
+
+const StageStep1Listen = lazy(() =>
+  import("@/components/simple/stage/StageStep1Listen").then((m) => ({
+    default: m.StageStep1Listen,
+  })),
+);
+const StageStep2Subtitles = lazy(() =>
+  import("@/components/simple/stage/StageStep2Subtitles").then((m) => ({
+    default: m.StageStep2Subtitles,
+  })),
+);
+const StageStep3PickWords = lazy(() =>
+  import("@/components/simple/stage/StageStep3PickWords").then((m) => ({
+    default: m.StageStep3PickWords,
+  })),
+);
+const StageStep4PracticeWords = lazy(() =>
+  import("@/components/simple/stage/StageStep4PracticeWords").then((m) => ({
+    default: m.StageStep4PracticeWords,
+  })),
+);
+const StageStep5ReadAndType = lazy(() =>
+  import("@/components/simple/stage/StageStep5ReadAndType").then((m) => ({
+    default: m.StageStep5ReadAndType,
+  })),
+);
+const StageStep6Grammar = lazy(() =>
+  import("@/components/simple/stage/StageStep6Grammar").then((m) => ({
+    default: m.StageStep6Grammar,
+  })),
+);
+const StageStep7FreeWriting = lazy(() =>
+  import("@/components/simple/stage/StageStep7FreeWriting").then((m) => ({
+    default: m.StageStep7FreeWriting,
+  })),
+);
+const StageStep8FreeSpeaking = lazy(() =>
+  import("@/components/simple/stage/StageStep8FreeSpeaking").then((m) => ({
+    default: m.StageStep8FreeSpeaking,
+  })),
+);
+const StageAnalysisCard = lazy(() =>
+  import("@/components/simple/stage/StageAnalysisCard").then((m) => ({
+    default: m.StageAnalysisCard,
+  })),
+);
+const StageStep9FinalExam = lazy(() =>
+  import("@/components/simple/stage/StageStep9FinalExam").then((m) => ({
+    default: m.StageStep9FinalExam,
+  })),
+);
 
 interface StageSessionPageProps {
   stageId: string;
@@ -93,22 +138,20 @@ function createFreshSessionState(stageId: string, step = 1): StageSessionState {
 
 export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps) {
   const navigate = useNavigate();
-  const {
-    settings,
-    progress,
-    myWords,
-    stageStates,
-    reports,
-    grammar,
-    updateSettings,
-    updateProgress,
-    updateGrammar,
-    upsertWord,
-    saveStageState,
-    saveReport,
-  } = useSimpleStore();
+  const { settings, progress, myWords, existingSaved, reports, grammar } = useSimpleStoreSelector(
+    (s) => ({
+      settings: s.settings,
+      progress: s.progress,
+      myWords: s.myWords,
+      existingSaved: s.stageStates[stageId] ?? null,
+      reports: s.reports,
+      grammar: s.grammar,
+    }),
+    shallowEqual,
+  );
+  const { updateSettings, updateProgress, updateGrammar, upsertWord, saveStageState, saveReport } =
+    useSimpleStoreActions();
 
-  const existingSaved = stageStates[stageId] ?? null;
   const [session, setSession] = useState<StageSessionState>(() =>
     existingSaved
       ? {
@@ -129,12 +172,17 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
   const [confirmRestartOpen, setConfirmRestartOpen] = useState(false);
   const [stepResetNonce, setStepResetNonce] = useState(0);
   const [isFullscreenActive, setIsFullscreenActive] = useState(false);
-  const [footerState, setFooterState] = useState<SessionFooterState>({});
   const [completionInfo, setCompletionInfo] = useState<{
     sessionId: string;
     overallPct: number;
     nextPartId: string | null;
   } | null>(null);
+
+  const footerStore = useMemo(() => createSessionFooterStore(), []);
+  const workspaceContextValue = useMemo(
+    () => ({ setFooterState: footerStore.setFooterState }),
+    [footerStore],
+  );
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const wakeLockRef = useRef<WakeLockController | null>(null);
@@ -142,6 +190,9 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
   const stepBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastArrowAtRef = useRef(0);
   const mountedRef = useRef(true);
+  const loadedWordsRef = useRef(false);
+  const loadedGrammarRef = useRef(false);
+  const loadedCatalogRef = useRef(false);
 
   const todayUtcKey = new Date().toISOString().slice(0, 10);
   const studyDayOrdinal = useMemo(() => {
@@ -154,11 +205,13 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
     [settings.dailyGoalMinutes, studyDayOrdinal],
   );
   const totalPlannedSec = plan.perStageMinutes * 60;
-  const timer = useActiveSessionTimer(totalPlannedSec, existingSaved?.activeElapsedSec ?? 0);
+  const timerController = useSessionTimerController(
+    totalPlannedSec,
+    existingSaved?.activeElapsedSec ?? 0,
+  );
+  const timerStatus = useSessionTimerStatus(timerController);
   const lang = settings.uiLang;
 
-  const latestElapsedRef = useRef(timer.activeElapsedSec);
-  latestElapsedRef.current = timer.activeElapsedSec;
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
@@ -167,12 +220,14 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
       const target = overrideState ?? sessionRef.current;
       void saveStageState({
         ...target,
-        activeElapsedSec: overrideState ? overrideState.activeElapsedSec : latestElapsedRef.current,
+        activeElapsedSec: overrideState
+          ? overrideState.activeElapsedSec
+          : timerController.getActiveElapsedSec(),
         updatedAt: new Date().toISOString(),
       });
       flushSimpleStoreNow();
     },
-    [saveStageState],
+    [saveStageState, timerController],
   );
 
   useEffect(() => {
@@ -188,11 +243,11 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
   }, [persistSnapshotImmediately]);
 
   useEffect(() => {
-    if (timer.paused) {
+    if (timerStatus.paused) {
       audioManager.stop();
       persistSnapshotImmediately();
     }
-  }, [timer.paused, persistSnapshotImmediately]);
+  }, [timerStatus.paused, persistSnapshotImmediately]);
 
   useEffect(() => {
     if (typeof document === "undefined" || typeof window === "undefined") return;
@@ -232,26 +287,61 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
     }
   }, [initialStep]);
 
+  // Always load the story immediately for this stage
   useEffect(() => {
     let active = true;
-    void Promise.all([
-      loadStoryPart(stageId),
-      loadCatalog(),
-      loadWords350(),
-      loadOxfordLevels(),
-      loadGrammarRules(),
-    ]).then(([st, cat, w350, ox, gr]) => {
-      if (!active) return;
-      setStory(st);
-      setCatalog(cat);
-      setWords350(w350);
-      setOxford(ox);
-      setGrammarRules(gr);
+    void loadStoryPart(stageId).then((st) => {
+      if (active) setStory(st);
     });
     return () => {
       active = false;
     };
   }, [stageId]);
+
+  // Load large vocabulary datasets only when reaching Steps 3+
+  useEffect(() => {
+    if (session.currentStep < 3 || loadedWordsRef.current) return;
+    loadedWordsRef.current = true;
+    let active = true;
+    void Promise.all([loadWords350(), loadOxfordLevels()]).then(([w350, ox]) => {
+      if (!active) return;
+      setWords350(w350);
+      setOxford(ox);
+    });
+    return () => {
+      active = false;
+    };
+  }, [session.currentStep]);
+
+  // Load grammar dataset only when reaching Steps 6 or 9
+  useEffect(() => {
+    if ((session.currentStep !== 6 && session.currentStep !== 9) || loadedGrammarRef.current) {
+      return;
+    }
+    loadedGrammarRef.current = true;
+    let active = true;
+    void loadGrammarRules().then((gr) => {
+      if (active) setGrammarRules(gr);
+    });
+    return () => {
+      active = false;
+    };
+  }, [session.currentStep]);
+
+  // Load catalog only for Step 9 next-stage lookup / completion card
+  useEffect(() => {
+    if ((session.currentStep !== 9 && !completionInfo) || loadedCatalogRef.current) {
+      return;
+    }
+    loadedCatalogRef.current = true;
+    let active = true;
+    void loadCatalog().then((cat) => {
+      if (active) setCatalog(cat);
+    });
+    return () => {
+      active = false;
+    };
+  }, [session.currentStep, completionInfo]);
 
   useEffect(() => {
     if (!settings.fullscreenSessions) return;
@@ -277,7 +367,7 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
     const write = () => {
       void saveStageState({
         ...session,
-        activeElapsedSec: latestElapsedRef.current,
+        activeElapsedSec: timerController.getActiveElapsedSec(),
         updatedAt: new Date().toISOString(),
       });
     };
@@ -287,7 +377,7 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
     }
     const tid = setTimeout(write, 0);
     return () => clearTimeout(tid);
-  }, [session, saveStageState]);
+  }, [session, saveStageState, timerController]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -313,8 +403,9 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
   const advanceToStep = useCallback(
     (nextStep: number, accuracyForCurrent?: number) => {
       audioManager.stop();
-      const elapsedForStep = Math.max(1, latestElapsedRef.current - stepStartElapsedRef.current);
-      stepStartElapsedRef.current = latestElapsedRef.current;
+      const nowElapsed = timerController.getActiveElapsedSec();
+      const elapsedForStep = Math.max(1, nowElapsed - stepStartElapsedRef.current);
+      stepStartElapsedRef.current = nowElapsed;
 
       setSession((prev) => {
         const filteredStats = prev.stepStats.filter((st) => st.step !== prev.currentStep);
@@ -350,7 +441,7 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
         if (mountedRef.current) setStepBannerVisible(false);
       }, 600);
     },
-    [currentStepDef.titleEn, plan.steps],
+    [currentStepDef.titleEn, plan.steps, timerController],
   );
 
   const goBackPreviousStep = useCallback(() => {
@@ -390,7 +481,8 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onKeyDown = (event: KeyboardEvent) => {
-      const modalOpen = confirmBackOpen || confirmRestartOpen || Boolean(footerState.modalOpen);
+      const footerSnap = footerStore.getSnapshot();
+      const modalOpen = confirmBackOpen || confirmRestartOpen || Boolean(footerSnap.modalOpen);
       const el = event.target instanceof HTMLElement ? event.target : null;
       const dir = evaluatePageArrowKey({
         key: event.key,
@@ -402,7 +494,7 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
         isDndGrabbed: Boolean(el?.closest?.('[data-dh-dnd-grabbed="true"]')),
         isContentEditable: Boolean(el?.isContentEditable),
         isInsideTextRole: Boolean(el?.closest?.('[role="textbox"]')),
-        typingInProgress: Boolean(footerState.typingInProgress),
+        typingInProgress: Boolean(footerSnap.typingInProgress),
         modalOpen,
       });
       if (!dir) return;
@@ -413,20 +505,20 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
         return;
       }
 
-      if (dir === "next" && footerState.onPrimary && !footerState.primaryDisabled) {
+      if (dir === "next" && footerSnap.onPrimary && !footerSnap.primaryDisabled) {
         event.preventDefault();
         lastArrowAtRef.current = now;
-        footerState.onPrimary();
-      } else if (dir === "prev" && footerState.onBack && !footerState.backDisabled) {
+        footerSnap.onPrimary();
+      } else if (dir === "prev" && footerSnap.onBack && !footerSnap.backDisabled) {
         event.preventDefault();
         lastArrowAtRef.current = now;
-        footerState.onBack();
+        footerSnap.onBack();
       }
     };
 
     window.addEventListener("keydown", onKeyDown, { capture: true });
     return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
-  }, [confirmBackOpen, confirmRestartOpen, footerState]);
+  }, [confirmBackOpen, confirmRestartOpen, footerStore]);
 
   const handleExitImmediately = useCallback(() => {
     audioManager.stop();
@@ -483,12 +575,12 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
     setShowingStageAnalysis(false);
     setCompletionInfo(null);
     stepStartElapsedRef.current = 0;
-    timer.reset(0);
+    timerController.reset(0);
     const fresh = createFreshSessionState(stageId, 1);
     setSession(fresh);
     persistSnapshotImmediately(fresh);
     setStepResetNonce((n) => n + 1);
-  }, [stageId, timer, persistSnapshotImmediately]);
+  }, [stageId, timerController, persistSnapshotImmediately]);
 
   const toggleFullscreen = async () => {
     if (typeof document !== "undefined" && document.fullscreenElement) {
@@ -547,9 +639,10 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
     const grammarRule = findGrammarRule(grammarRules, grammarNode.primaryRuleId);
 
     const sessionId = `${stageId}-${Date.now()}`;
+    const totalActiveElapsedSec = timerController.getActiveElapsedSec();
     const completedSession: StageSessionState = {
       ...session,
-      activeElapsedSec: latestElapsedRef.current,
+      activeElapsedSec: totalActiveElapsedSec,
       examResultBySkill: result.bySkill,
       completed: true,
       updatedAt: new Date().toISOString(),
@@ -569,7 +662,7 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
     flushSimpleStoreNow();
 
     const todayKey = new Date().toISOString().slice(0, 10);
-    const addedMinutes = Math.max(1, Math.round(latestElapsedRef.current / 60));
+    const addedMinutes = Math.max(1, Math.round(totalActiveElapsedSec / 60));
     const prevMinutesToday = progress.minutesByDay[todayKey] ?? 0;
     const completedIds = progress.completedStageIds.includes(stageId)
       ? progress.completedStageIds
@@ -615,7 +708,7 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
   const stepTitle = lang === "ar" ? currentStepDef.titleAr : currentStepDef.titleEn;
 
   return (
-    <SessionWorkspaceProvider value={{ setFooterState }}>
+    <SessionWorkspaceProvider value={workspaceContextValue}>
       <StageRoot ref={containerRef} reduceMotion={settings.reduceMotion}>
         <StageHeader
           progressFraction={progressFraction}
@@ -630,10 +723,10 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
               showVerifiedArabic: !settings.showArabic,
             })
           }
-          paused={timer.paused}
-          pauseReason={timer.pauseReason}
-          onTogglePause={timer.toggleManualPause}
-          onResume={timer.resume}
+          paused={timerStatus.paused}
+          pauseReason={timerStatus.pauseReason}
+          onTogglePause={timerController.toggleManualPause}
+          onResume={timerController.resume}
           onRestart={() => setConfirmRestartOpen(true)}
           isFullscreen={isFullscreenActive}
           onToggleFullscreen={() => void toggleFullscreen()}
@@ -707,225 +800,240 @@ export function StageSessionPage({ stageId, initialStep }: StageSessionPageProps
             <div className="dh-simple-card mx-auto w-full max-w-md p-6 text-center text-sm text-[#a8a2a3]">
               Loading stage {stageId}...
             </div>
-          ) : session.currentStep === 1 ? (
-            <StageStep1Listen
-              key={`1-${stepResetNonce}`}
-              story={story}
-              audioSpeed={settings.audioSpeed}
-              initialElapsedMs={session.stepState?.listenElapsedMs ?? 0}
-              sessionPaused={timer.paused}
-              onChangeSpeed={(speed) => void updateSettings({ audioSpeed: speed })}
-              onProgressReport={(ms) => updateResumeMeta(1, 1, { listenElapsedMs: ms })}
-              onCompleteStep={() => advanceToStep(2, 100)}
-            />
-          ) : session.currentStep === 2 ? (
-            <StageStep2Subtitles
-              key={`2-${stepResetNonce}`}
-              story={story}
-              audioSpeed={settings.audioSpeed}
-              showArabic={settings.showArabic}
-              initialSentenceIndex={session.stepState?.subtitleIndex ?? 0}
-              sessionPaused={timer.paused}
-              onChangeSpeed={(speed) => void updateSettings({ audioSpeed: speed })}
-              onProgressReport={(idx, total) =>
-                updateResumeMeta(idx, total, { subtitleIndex: Math.max(0, idx - 1) })
-              }
-              onBackStep={() => advanceToStep(1)}
-              onCompleteStep={() => advanceToStep(3, 100)}
-            />
-          ) : session.currentStep === 3 ? (
-            <StageStep3PickWords
-              key={`3-${stepResetNonce}`}
-              story={story}
-              words350={words350}
-              oxford={oxford}
-              selectedWords={session.pickedWords}
-              onChangeSelectedWords={(next) =>
-                setSession((prev) => ({ ...prev, pickedWords: next }))
-              }
-              onProgressReport={(pickedCount, suggestedTotal) =>
-                updateResumeMeta(Math.max(1, pickedCount), Math.max(1, suggestedTotal))
-              }
-              onBackStep={() => advanceToStep(2)}
-              onPracticeWords={() => advanceToStep(4, 100)}
-            />
-          ) : session.currentStep === 4 ? (
-            <StageStep4PracticeWords
-              key={`4-${stepResetNonce}`}
-              story={story}
-              pickedWords={session.pickedWords}
-              words350={words350}
-              oxford={oxford}
-              existingMyWords={myWords}
-              showArabic={settings.showArabic}
-              showDraftArabic={settings.showDraftArabic}
-              initialWordIndex={session.stepState?.wordPracticeIndex ?? 0}
-              sessionPaused={timer.paused}
-              onSaveWord={upsertWord}
-              onMarkPracticed={(w) =>
-                setSession((prev) => ({
-                  ...prev,
-                  practicedWords: prev.practicedWords.includes(w)
-                    ? prev.practicedWords
-                    : [...prev.practicedWords, w],
-                }))
-              }
-              onProgressReport={(wordIdx, totalWords) =>
-                updateResumeMeta(wordIdx, totalWords, {
-                  wordPracticeIndex: Math.max(0, wordIdx - 1),
-                })
-              }
-              onBackStep={() => advanceToStep(3)}
-              onCompleteStep={() => advanceToStep(5, 100)}
-            />
-          ) : session.currentStep === 5 ? (
-            <StageStep5ReadAndType
-              key={`5-${stepResetNonce}`}
-              story={story}
-              words350={words350}
-              oxford={oxford}
-              myWords={myWords}
-              pickedWords={session.pickedWords}
-              audioSpeed={settings.audioSpeed}
-              showArabic={settings.showArabic}
-              showDraftArabic={settings.showDraftArabic}
-              {...(session.stepState ? { initialResume: session.stepState } : {})}
-              sessionPaused={timer.paused}
-              onChangeSpeed={(speed) => void updateSettings({ audioSpeed: speed })}
-              onUpsertWord={upsertWord}
-              onRecordMetrics={handleRecordStep5Metrics}
-              onProgressReport={({ itemIndex, itemTotal, ...patch }) =>
-                updateResumeMeta(itemIndex, itemTotal, patch)
-              }
-              onBackStep={() => advanceToStep(4)}
-              onCompleteStep={() => advanceToStep(6, session.typingAccuracyPct)}
-            />
-          ) : session.currentStep === 6 && grammarRules.length > 0 ? (
-            <StageStep6Grammar
-              key={`6-${stepResetNonce}`}
-              grammarStageId={story.grammarStageId}
-              grammarRules={grammarRules}
-              grammarState={grammar}
-              showArabic={settings.showArabic}
-              showDraftArabic={settings.showDraftArabic}
-              {...(session.stepState?.grammarShowingIntro !== undefined
-                ? { initialShowingIntro: session.stepState.grammarShowingIntro }
-                : {})}
-              initialItemIndex={session.stepState?.grammarItemIndex ?? 0}
-              onSaveGrammarProgress={updateGrammar}
-              onRecordCounts={(correct, total) =>
-                setSession((prev) => ({
-                  ...prev,
-                  grammarCorrectCount: correct,
-                  grammarTotalCount: total,
-                }))
-              }
-              onProgressReport={(showingIntro, itemIdx, totalItems) =>
-                updateResumeMeta(itemIdx, totalItems, {
-                  grammarShowingIntro: showingIntro,
-                  grammarItemIndex: Math.max(0, itemIdx - 1),
-                })
-              }
-              onBackStep={() => advanceToStep(5)}
-              onCompleteStep={() => {
-                const gAcc =
-                  session.grammarTotalCount > 0
-                    ? Math.round((session.grammarCorrectCount / session.grammarTotalCount) * 100)
-                    : 100;
-                advanceToStep(7, gAcc);
-              }}
-            />
-          ) : session.currentStep === 7 ? (
-            <StageStep7FreeWriting
-              key={`7-${stepResetNonce}`}
-              story={story}
-              targetWords={session.pickedWords}
-              initialDrafts={session.writingDrafts}
-              onSaveDrafts={(drafts) =>
-                setSession((prev) => ({
-                  ...prev,
-                  writingDrafts: drafts,
-                  currentItemIndex: Math.max(1, drafts.filter((d) => d.trim().length > 0).length),
-                  currentItemTotal: Math.max(1, story.writingQuestions.length || 3),
-                }))
-              }
-              onBackStep={() => advanceToStep(6)}
-              onCompleteStep={() => advanceToStep(8, 100)}
-            />
-          ) : session.currentStep === 8 && !showingStageAnalysis ? (
-            <StageStep8FreeSpeaking
-              key={`8-${stepResetNonce}`}
-              story={story}
-              targetWords={session.pickedWords}
-              initialTranscript={session.speakingTranscript}
-              initialElapsedSec={session.speakingElapsedSec}
-              sessionPaused={timer.paused}
-              onDraftProgress={(transcript, elapsedSec) =>
-                setSession((prev) => ({
-                  ...prev,
-                  speakingTranscript: transcript,
-                  speakingElapsedSec: elapsedSec,
-                }))
-              }
-              onBackStep={() => advanceToStep(7)}
-              onFinishSpeaking={(transcript, elapsedSec) => {
-                setSession((prev) => ({
-                  ...prev,
-                  speakingTranscript: transcript,
-                  speakingElapsedSec: elapsedSec,
-                }));
-                setShowingStageAnalysis(true);
-              }}
-            />
-          ) : session.currentStep === 8 && showingStageAnalysis ? (
-            <StageAnalysisCard
-              key={`8a-${stepResetNonce}`}
-              stageTitle={story.title}
-              session={session}
-              transcript={session.speakingTranscript}
-              onSaveSpeakingReport={(rep: SpeakingReport) =>
-                setSession((prev) => ({ ...prev, speakingReport: rep }))
-              }
-              onSpeakAgain={() => {
-                setShowingStageAnalysis(false);
-                setSession((prev) => ({ ...prev, speakingReport: null }));
-              }}
-              onContinueToExam={() => {
-                setShowingStageAnalysis(false);
-                advanceToStep(9, 100);
-              }}
-            />
-          ) : session.currentStep === 9 && activeGrammarRule ? (
-            <StageStep9FinalExam
-              key={`9-${stepResetNonce}`}
-              story={story}
-              pickedWords={session.pickedWords}
-              words350={words350}
-              grammarRule={activeGrammarRule}
-              uiLang={lang}
-              hasNextPart={Boolean(nextPartId)}
-              initialQuestionIndex={session.stepState?.examQuestionIndex ?? 0}
-              initialAnswers={session.stepState?.examAnswers ?? {}}
-              onProgressReport={(idx, total, ans) =>
-                updateResumeMeta(idx, total, {
-                  examQuestionIndex: Math.max(0, idx - 1),
-                  examAnswers: ans,
-                })
-              }
-              onBackStep={() => advanceToStep(8)}
-              onFinishExam={(res, action) => void handleFinishStageExam(res, action)}
-            />
           ) : (
-            <div className="dh-simple-card mx-auto max-w-md p-6 text-center text-xs text-[#a8a2a3]">
-              Preparing step {session.currentStep}...
-            </div>
+            <Suspense
+              fallback={
+                <div className="dh-simple-card mx-auto w-full max-w-md p-6 text-center text-sm text-[#a8a2a3]">
+                  Preparing step {session.currentStep}...
+                </div>
+              }
+            >
+              {session.currentStep === 1 ? (
+                <StageStep1Listen
+                  key={`1-${stepResetNonce}`}
+                  story={story}
+                  audioSpeed={settings.audioSpeed}
+                  initialElapsedMs={session.stepState?.listenElapsedMs ?? 0}
+                  sessionPaused={timerStatus.paused}
+                  onChangeSpeed={(speed) => void updateSettings({ audioSpeed: speed })}
+                  onProgressReport={(ms) => updateResumeMeta(1, 1, { listenElapsedMs: ms })}
+                  onCompleteStep={() => advanceToStep(2, 100)}
+                />
+              ) : session.currentStep === 2 ? (
+                <StageStep2Subtitles
+                  key={`2-${stepResetNonce}`}
+                  story={story}
+                  audioSpeed={settings.audioSpeed}
+                  showArabic={settings.showArabic}
+                  initialSentenceIndex={session.stepState?.subtitleIndex ?? 0}
+                  sessionPaused={timerStatus.paused}
+                  onChangeSpeed={(speed) => void updateSettings({ audioSpeed: speed })}
+                  onProgressReport={(idx, total) =>
+                    updateResumeMeta(idx, total, { subtitleIndex: Math.max(0, idx - 1) })
+                  }
+                  onBackStep={() => advanceToStep(1)}
+                  onCompleteStep={() => advanceToStep(3, 100)}
+                />
+              ) : session.currentStep === 3 ? (
+                <StageStep3PickWords
+                  key={`3-${stepResetNonce}`}
+                  story={story}
+                  words350={words350}
+                  oxford={oxford}
+                  selectedWords={session.pickedWords}
+                  onChangeSelectedWords={(next) =>
+                    setSession((prev) => ({ ...prev, pickedWords: next }))
+                  }
+                  onProgressReport={(pickedCount, suggestedTotal) =>
+                    updateResumeMeta(Math.max(1, pickedCount), Math.max(1, suggestedTotal))
+                  }
+                  onBackStep={() => advanceToStep(2)}
+                  onPracticeWords={() => advanceToStep(4, 100)}
+                />
+              ) : session.currentStep === 4 ? (
+                <StageStep4PracticeWords
+                  key={`4-${stepResetNonce}`}
+                  story={story}
+                  pickedWords={session.pickedWords}
+                  words350={words350}
+                  oxford={oxford}
+                  existingMyWords={myWords}
+                  showArabic={settings.showArabic}
+                  showDraftArabic={settings.showDraftArabic}
+                  initialWordIndex={session.stepState?.wordPracticeIndex ?? 0}
+                  sessionPaused={timerStatus.paused}
+                  onSaveWord={upsertWord}
+                  onMarkPracticed={(w) =>
+                    setSession((prev) => ({
+                      ...prev,
+                      practicedWords: prev.practicedWords.includes(w)
+                        ? prev.practicedWords
+                        : [...prev.practicedWords, w],
+                    }))
+                  }
+                  onProgressReport={(wordIdx, totalWords) =>
+                    updateResumeMeta(wordIdx, totalWords, {
+                      wordPracticeIndex: Math.max(0, wordIdx - 1),
+                    })
+                  }
+                  onBackStep={() => advanceToStep(3)}
+                  onCompleteStep={() => advanceToStep(5, 100)}
+                />
+              ) : session.currentStep === 5 ? (
+                <StageStep5ReadAndType
+                  key={`5-${stepResetNonce}`}
+                  story={story}
+                  words350={words350}
+                  oxford={oxford}
+                  myWords={myWords}
+                  pickedWords={session.pickedWords}
+                  audioSpeed={settings.audioSpeed}
+                  showArabic={settings.showArabic}
+                  showDraftArabic={settings.showDraftArabic}
+                  {...(session.stepState ? { initialResume: session.stepState } : {})}
+                  sessionPaused={timerStatus.paused}
+                  onChangeSpeed={(speed) => void updateSettings({ audioSpeed: speed })}
+                  onUpsertWord={upsertWord}
+                  onRecordMetrics={handleRecordStep5Metrics}
+                  onProgressReport={({ itemIndex, itemTotal, ...patch }) =>
+                    updateResumeMeta(itemIndex, itemTotal, patch)
+                  }
+                  onBackStep={() => advanceToStep(4)}
+                  onCompleteStep={() => advanceToStep(6, session.typingAccuracyPct)}
+                />
+              ) : session.currentStep === 6 && grammarRules.length > 0 ? (
+                <StageStep6Grammar
+                  key={`6-${stepResetNonce}`}
+                  grammarStageId={story.grammarStageId}
+                  grammarRules={grammarRules}
+                  grammarState={grammar}
+                  showArabic={settings.showArabic}
+                  showDraftArabic={settings.showDraftArabic}
+                  {...(session.stepState?.grammarShowingIntro !== undefined
+                    ? { initialShowingIntro: session.stepState.grammarShowingIntro }
+                    : {})}
+                  initialItemIndex={session.stepState?.grammarItemIndex ?? 0}
+                  onSaveGrammarProgress={updateGrammar}
+                  onRecordCounts={(correct, total) =>
+                    setSession((prev) => ({
+                      ...prev,
+                      grammarCorrectCount: correct,
+                      grammarTotalCount: total,
+                    }))
+                  }
+                  onProgressReport={(showingIntro, itemIdx, totalItems) =>
+                    updateResumeMeta(itemIdx, totalItems, {
+                      grammarShowingIntro: showingIntro,
+                      grammarItemIndex: Math.max(0, itemIdx - 1),
+                    })
+                  }
+                  onBackStep={() => advanceToStep(5)}
+                  onCompleteStep={() => {
+                    const gAcc =
+                      session.grammarTotalCount > 0
+                        ? Math.round(
+                            (session.grammarCorrectCount / session.grammarTotalCount) * 100,
+                          )
+                        : 100;
+                    advanceToStep(7, gAcc);
+                  }}
+                />
+              ) : session.currentStep === 7 ? (
+                <StageStep7FreeWriting
+                  key={`7-${stepResetNonce}`}
+                  story={story}
+                  targetWords={session.pickedWords}
+                  initialDrafts={session.writingDrafts}
+                  onSaveDrafts={(drafts) =>
+                    setSession((prev) => ({
+                      ...prev,
+                      writingDrafts: drafts,
+                      currentItemIndex: Math.max(
+                        1,
+                        drafts.filter((d) => d.trim().length > 0).length,
+                      ),
+                      currentItemTotal: Math.max(1, story.writingQuestions.length || 3),
+                    }))
+                  }
+                  onBackStep={() => advanceToStep(6)}
+                  onCompleteStep={() => advanceToStep(8, 100)}
+                />
+              ) : session.currentStep === 8 && !showingStageAnalysis ? (
+                <StageStep8FreeSpeaking
+                  key={`8-${stepResetNonce}`}
+                  story={story}
+                  targetWords={session.pickedWords}
+                  initialTranscript={session.speakingTranscript}
+                  initialElapsedSec={session.speakingElapsedSec}
+                  sessionPaused={timerStatus.paused}
+                  onDraftProgress={(transcript, elapsedSec) =>
+                    setSession((prev) => ({
+                      ...prev,
+                      speakingTranscript: transcript,
+                      speakingElapsedSec: elapsedSec,
+                    }))
+                  }
+                  onBackStep={() => advanceToStep(7)}
+                  onFinishSpeaking={(transcript, elapsedSec) => {
+                    setSession((prev) => ({
+                      ...prev,
+                      speakingTranscript: transcript,
+                      speakingElapsedSec: elapsedSec,
+                    }));
+                    setShowingStageAnalysis(true);
+                  }}
+                />
+              ) : session.currentStep === 8 && showingStageAnalysis ? (
+                <StageAnalysisCard
+                  key={`8a-${stepResetNonce}`}
+                  stageTitle={story.title}
+                  session={session}
+                  transcript={session.speakingTranscript}
+                  onSaveSpeakingReport={(rep: SpeakingReport) =>
+                    setSession((prev) => ({ ...prev, speakingReport: rep }))
+                  }
+                  onSpeakAgain={() => {
+                    setShowingStageAnalysis(false);
+                    setSession((prev) => ({ ...prev, speakingReport: null }));
+                  }}
+                  onContinueToExam={() => {
+                    setShowingStageAnalysis(false);
+                    advanceToStep(9, 100);
+                  }}
+                />
+              ) : session.currentStep === 9 && activeGrammarRule ? (
+                <StageStep9FinalExam
+                  key={`9-${stepResetNonce}`}
+                  story={story}
+                  pickedWords={session.pickedWords}
+                  words350={words350}
+                  grammarRule={activeGrammarRule}
+                  uiLang={lang}
+                  hasNextPart={Boolean(nextPartId)}
+                  initialQuestionIndex={session.stepState?.examQuestionIndex ?? 0}
+                  initialAnswers={session.stepState?.examAnswers ?? {}}
+                  onProgressReport={(idx, total, ans) =>
+                    updateResumeMeta(idx, total, {
+                      examQuestionIndex: Math.max(0, idx - 1),
+                      examAnswers: ans,
+                    })
+                  }
+                  onBackStep={() => advanceToStep(8)}
+                  onFinishExam={(res, action) => void handleFinishStageExam(res, action)}
+                />
+              ) : (
+                <div className="dh-simple-card mx-auto max-w-md p-6 text-center text-xs text-[#a8a2a3]">
+                  Preparing step {session.currentStep}...
+                </div>
+              )}
+            </Suspense>
           )}
         </StageBody>
 
         {!completionInfo && (
           <StageFooter
-            footerState={footerState}
-            remainingSec={timer.remainingSec}
+            footerStore={footerStore}
+            timerController={timerController}
             fallbackStat={`${session.typingAccuracyPct}% ${pickUi(UI_STRINGS.session.accuracy, lang)}`}
             uiLang={lang}
             fallbackBackDisabled={session.currentStep <= 1}

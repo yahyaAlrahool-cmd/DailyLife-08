@@ -2,9 +2,13 @@ import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-ro
 import { useState, type FormEvent } from "react";
 import { MailCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { getValidatedUser, safeRedirect, signIn, signUp } from "@/services/auth";
 import { AuthLayout, Field, FormError, PasswordInput } from "@/components/auth/AuthLayout";
-import { friendlyAuthError, validateEmail, validatePassword } from "@/lib/auth";
+import {
+  friendlyAuthError,
+  safeRedirect,
+  validateEmail,
+  validatePassword,
+} from "@/lib/auth-validators";
 
 type Search = { mode?: "signin" | "signup" | undefined; redirect?: string | undefined };
 
@@ -21,6 +25,7 @@ export const Route = createFileRoute("/auth")({
     redirect: typeof s["redirect"] === "string" ? s["redirect"] : undefined,
   }),
   beforeLoad: async ({ search }) => {
+    const { getValidatedUser } = await import("@/services/auth");
     const { data } = await getValidatedUser();
     if (data.user) throw redirect({ to: postAuthDestination(search.redirect) });
   },
@@ -69,6 +74,7 @@ function AuthPage() {
     if (Object.values(next).some(Boolean)) return;
     setBusy(true);
     try {
+      const { signIn, signUp } = await import("@/services/auth");
       if (signup) {
         const { data, error } = await signUp(email, password);
         if (error) return setFormError(friendlyAuthError(error.message));

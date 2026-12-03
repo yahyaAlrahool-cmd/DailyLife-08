@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 export type PauseReason = "manual" | "hidden" | "idle" | null;
 
@@ -95,73 +95,229 @@ export function formatMmSs(totalSec: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
-export function useActiveSessionTimer(totalPlannedSec: number, initialElapsedSec = 0) {
-  const [timer, setTimer] = useState<ActiveTimerState>(() =>
-    createInitialTimerState(initialElapsedSec),
-  );
-  const timerRef = useRef(timer);
-  timerRef.current = timer;
+export interface SessionTimerStatusSnapshot {
+  paused: boolean;
+  pauseReason: PauseReason;
+}
 
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setTimer((prev) => tickTimerSecond(prev, Date.now()));
+export interface SessionTimerTimeSnapshot {
+  activeElapsedSec: number;
+  remainingSec: number;
+}
+
+export class SessionTimerController {
+  private state: ActiveTimerState;
+  private totalPlannedSec: number;
+  private statusSnapshot: SessionTimerStatusSnapshot;
+  private timeSnapshot: SessionTimerTimeSnapshot;
+  private statusListeners = new Set<() => void>();
+  private timeListeners = new Set<() => void>();
+  private intervalId: ReturnType<typeof setInterval> | null = null;
+  private cleanupEvents: (() => void) | null = null;
+  private started = false;
+
+  constructor(totalPlannedSec: number, initialElapsedSec = 0) {
+    this.totalPlannedSec = Math.max(0, totalPlannedSec);
+    this.state = createInitialTimerState(initialElapsedSec);
+    this.statusSnapshot = {
+      paused: this.state.paused,
+      pauseReason: this.state.pauseReason,
+    };
+    this.timeSnapshot = {
+      activeElapsedSec: this.state.activeElapsedSec,
+      remainingSec: Math.max(0, this.totalPlannedSec - this.state.activeElapsedSec),
+    };
+  }
+
+  private applyState(next: ActiveTimerState): void {
+    const prevStatus = this.statusSnapshot;
+    const prevTime = this.timeSnapshot;
+    this.state = next;
+
+    const statusChanged =
+      prevStatus.paused !== next.paused || prevStatus.pauseReason !== next.pauseReason;
+    if (statusChanged) {
+      this.statusSnapshot = {
+        paused: next.paused,
+        pauseReason: next.pauseReason,
+      };
+    }
+
+    const nextRemaining = Math.max(0, this.totalPlannedSec - next.activeElapsedSec);
+    const timeChanged =
+      prevTime.activeElapsedSec !== next.activeElapsedSec ||
+      prevTime.remainingSec !== nextRemaining;
+    if (timeChanged) {
+      this.timeSnapshot = {
+        activeElapsedSec: next.activeElapsedSec,
+        remainingSec: nextRemaining,
+      };
+    }
+
+    if (statusChanged) {
+      this.statusListeners.forEach((cb) => cb());
+    }
+    if (timeChanged) {
+      this.timeListeners.forEach((cb) => cb());
+    }
+  }
+
+  setTotalPlannedSec(nextPlannedSec: number): void {
+    const safePlanned = Math.max(0, nextPlannedSec);
+    if (this.totalPlannedSec === safePlanned) return;
+    this.totalPlannedSec = safePlanned;
+    const nextRemaining = Math.max(0, safePlanned - this.state.activeElapsedSec);
+    if (this.timeSnapshot.remainingSec !== nextRemaining) {
+      this.timeSnapshot = {
+        activeElapsedSec: this.state.activeElapsedSec,
+        remainingSec: nextRemaining,
+      };
+      this.timeListeners.forEach((cb) => cb());
+    }
+  }
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    this.intervalId = setInterval(() => {
+      this.applyState(tickTimerSecond(this.state, Date.now()));
     }, 1000);
-    return () => clearInterval(interval);
-  }, []);
+
+    if (typeof document !== "undefined" && typeof window !== "undefined") {
+      const onVisibility = () => {
+        this.applyState(
+          applyVisibilityChange(this.state, document.visibilityState === "hidden", Date.now()),
+        );
+      };
+      let lastRecorded = 0;
+      const onActivity = () => {
+        const now = Date.now();
+        if (now - lastRecorded < 500) return;
+        lastRecorded = now;
+        this.applyState(recordTimerActivity(this.state, now));
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      window.addEventListener("pointerdown", onActivity, { passive: true });
+      window.addEventListener("keydown", onActivity, { passive: true });
+      window.addEventListener("input", onActivity, { passive: true });
+      this.cleanupEvents = () => {
+        document.removeEventListener("visibilitychange", onVisibility);
+        window.removeEventListener("pointerdown", onActivity);
+        window.removeEventListener("keydown", onActivity);
+        window.removeEventListener("input", onActivity);
+      };
+    }
+  }
+
+  destroy(): void {
+    if (!this.started) return;
+    this.started = false;
+    if (this.intervalId !== null) {
+      clearInterval(this.intervalId);
+      this.intervalId = null;
+    }
+    if (this.cleanupEvents) {
+      this.cleanupEvents();
+      this.cleanupEvents = null;
+    }
+  }
+
+  getActiveElapsedSec(): number {
+    return this.state.activeElapsedSec;
+  }
+
+  getStatusSnapshot = (): SessionTimerStatusSnapshot => this.statusSnapshot;
+
+  getTimeSnapshot = (): SessionTimerTimeSnapshot => this.timeSnapshot;
+
+  subscribeStatus = (listener: () => void): (() => void) => {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  };
+
+  subscribeTime = (listener: () => void): (() => void) => {
+    this.timeListeners.add(listener);
+    return () => {
+      this.timeListeners.delete(listener);
+    };
+  };
+
+  toggleManualPause = (): void => {
+    this.applyState(
+      this.state.paused
+        ? resumeTimerState(this.state, Date.now())
+        : pauseTimerState(this.state, "manual"),
+    );
+  };
+
+  resume = (): void => {
+    this.applyState(resumeTimerState(this.state, Date.now()));
+  };
+
+  reset = (newElapsedSec = 0): void => {
+    this.applyState(createInitialTimerState(newElapsedSec, Date.now()));
+  };
+}
+
+export function useSessionTimerController(
+  totalPlannedSec: number,
+  initialElapsedSec = 0,
+): SessionTimerController {
+  const controllerRef = useRef<SessionTimerController | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = new SessionTimerController(totalPlannedSec, initialElapsedSec);
+  }
+  const controller = controllerRef.current;
 
   useEffect(() => {
-    if (typeof document === "undefined" || typeof window === "undefined") return;
+    controller.setTotalPlannedSec(totalPlannedSec);
+  }, [controller, totalPlannedSec]);
 
-    const onVisibility = () => {
-      setTimer((prev) =>
-        applyVisibilityChange(prev, document.visibilityState === "hidden", Date.now()),
-      );
-    };
-
-    let lastRecorded = 0;
-    const onActivity = () => {
-      const now = Date.now();
-      if (now - lastRecorded < 500) return;
-      lastRecorded = now;
-      setTimer((prev) => recordTimerActivity(prev, now));
-    };
-
-    document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("pointerdown", onActivity, { passive: true });
-    window.addEventListener("keydown", onActivity, { passive: true });
-    window.addEventListener("input", onActivity, { passive: true });
-
+  useEffect(() => {
+    controller.start();
     return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("pointerdown", onActivity);
-      window.removeEventListener("keydown", onActivity);
-      window.removeEventListener("input", onActivity);
+      controller.destroy();
     };
-  }, []);
+  }, [controller]);
 
-  const toggleManualPause = useCallback(() => {
-    setTimer((prev) =>
-      prev.paused ? resumeTimerState(prev, Date.now()) : pauseTimerState(prev, "manual"),
-    );
-  }, []);
+  return controller;
+}
 
-  const resume = useCallback(() => {
-    setTimer((prev) => resumeTimerState(prev, Date.now()));
-  }, []);
+export function useSessionTimerStatus(
+  controller: SessionTimerController,
+): SessionTimerStatusSnapshot {
+  return useSyncExternalStore(
+    controller.subscribeStatus,
+    controller.getStatusSnapshot,
+    controller.getStatusSnapshot,
+  );
+}
 
-  const reset = useCallback((newElapsedSec = 0) => {
-    setTimer(createInitialTimerState(newElapsedSec, Date.now()));
-  }, []);
+export function useSessionTimerTime(controller: SessionTimerController): SessionTimerTimeSnapshot {
+  return useSyncExternalStore(
+    controller.subscribeTime,
+    controller.getTimeSnapshot,
+    controller.getTimeSnapshot,
+  );
+}
 
-  const remainingSec = Math.max(0, totalPlannedSec - timer.activeElapsedSec);
+export function useActiveSessionTimer(totalPlannedSec: number, initialElapsedSec = 0) {
+  const controller = useSessionTimerController(totalPlannedSec, initialElapsedSec);
+  const status = useSessionTimerStatus(controller);
+  const time = useSessionTimerTime(controller);
 
-  return {
-    activeElapsedSec: timer.activeElapsedSec,
-    remainingSec,
-    paused: timer.paused,
-    pauseReason: timer.pauseReason,
-    toggleManualPause,
-    resume,
-    reset,
-  };
+  return useMemo(
+    () => ({
+      activeElapsedSec: time.activeElapsedSec,
+      remainingSec: time.remainingSec,
+      paused: status.paused,
+      pauseReason: status.pauseReason,
+      toggleManualPause: controller.toggleManualPause,
+      resume: controller.resume,
+      reset: controller.reset,
+    }),
+    [time.activeElapsedSec, time.remainingSec, status.paused, status.pauseReason, controller],
+  );
 }

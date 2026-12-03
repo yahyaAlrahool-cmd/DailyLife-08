@@ -676,6 +676,7 @@ export function DraggableWordBuilder({
       <div
         ref={ghostRef}
         aria-hidden="true"
+        data-dragging={draggingChipId ? "true" : undefined}
         style={{
           transform: "translate3d(-9999px, -9999px, 0)",
           opacity: draggingChipId ? 1 : 0,

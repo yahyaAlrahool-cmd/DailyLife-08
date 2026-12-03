@@ -1,10 +1,20 @@
-import type { SessionFooterState } from "@/components/simple/SessionWorkspaceContext";
-import { formatMmSs } from "@/lib/simple/session-timer";
+import {
+  useSessionFooterSnapshot,
+  type SessionFooterState,
+  type SessionFooterStore,
+} from "@/components/simple/SessionWorkspaceContext";
+import {
+  formatMmSs,
+  useSessionTimerTime,
+  type SessionTimerController,
+} from "@/lib/simple/session-timer";
 import { UI_STRINGS, pickUi, type UiLang } from "@/content/simple/ui-strings";
 
 interface StageFooterProps {
-  footerState: SessionFooterState;
+  footerState?: SessionFooterState;
+  footerStore?: SessionFooterStore;
   remainingSec?: number | null;
+  timerController?: SessionTimerController;
   fallbackStat?: string;
   uiLang?: UiLang;
   onFallbackBack?: () => void;
@@ -12,22 +22,45 @@ interface StageFooterProps {
   onFallbackPrimary?: () => void;
 }
 
+function StageTimerPill({
+  controller,
+  uiLang,
+}: {
+  controller: SessionTimerController;
+  uiLang: UiLang;
+}) {
+  const { remainingSec } = useSessionTimerTime(controller);
+  return (
+    <>
+      <span>
+        {formatMmSs(remainingSec)} {pickUi(UI_STRINGS.session.left, uiLang)}
+      </span>
+      <span className="text-[#5d5658]">·</span>
+    </>
+  );
+}
+
 export function StageFooter({
-  footerState,
+  footerState: propFooterState,
+  footerStore,
   remainingSec = null,
+  timerController,
   fallbackStat = "",
   uiLang = "en",
   onFallbackBack,
   fallbackBackDisabled = false,
   onFallbackPrimary,
 }: StageFooterProps) {
+  const storeFooterState = useSessionFooterSnapshot(footerStore);
+  const footerState = footerStore ? storeFooterState : (propFooterState ?? {});
+
   const resolvedBackLabel = footerState.backLabel ?? pickUi(UI_STRINGS.session.back, uiLang);
   const resolvedPrimaryLabel = footerState.primaryLabel ?? pickUi(UI_STRINGS.session.next, uiLang);
   const backDisabled =
     Boolean(footerState.backDisabled) || (!footerState.onBack && fallbackBackDisabled);
 
   return (
-    <footer className="shrink-0 border-t border-[#2b2728] bg-[#0f0d0e]/95 px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-2.5 sm:px-8 lg:px-10">
+    <footer className="shrink-0 border-t border-[#2b2728] bg-[#0f0d0e] px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-2.5 sm:px-8 lg:px-10">
       <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-2 sm:gap-3">
         <button
           type="button"
@@ -77,8 +110,10 @@ export function StageFooter({
                     type="button"
                     onClick={() => footerState.onJumpPage?.(mappedIdx)}
                     aria-label={`Go to item ${mappedIdx + 1}`}
-                    className={`h-2 rounded-full transition-all ${
-                      active ? "w-5 bg-[#2fd37a]" : "w-2 bg-[#5d5658]"
+                    className={`h-2 w-4 origin-center rounded-full transition-[transform,opacity] ${
+                      active
+                        ? "scale-x-100 bg-[#2fd37a] opacity-100"
+                        : "scale-x-[0.4] bg-[#5d5658] opacity-75"
                     }`}
                   />
                 );
@@ -90,15 +125,21 @@ export function StageFooter({
             dir={uiLang === "ar" ? "rtl" : "ltr"}
             className="dh-simple-tabular inline-flex shrink-0 items-center gap-2 rounded-full border border-[#2b2728] bg-[#1b1819] px-3.5 py-2 text-xs font-semibold text-[#f4f1f0]"
           >
-            {remainingSec !== null && (
-              <>
-                <span>
-                  {formatMmSs(remainingSec)} {pickUi(UI_STRINGS.session.left, uiLang)}
-                </span>
-                <span className="text-[#5d5658]">·</span>
-              </>
+            {timerController ? (
+              <StageTimerPill controller={timerController} uiLang={uiLang} />
+            ) : (
+              remainingSec !== null && (
+                <>
+                  <span>
+                    {formatMmSs(remainingSec)} {pickUi(UI_STRINGS.session.left, uiLang)}
+                  </span>
+                  <span className="text-[#5d5658]">·</span>
+                </>
+              )
             )}
-            <span className="text-[#2fd37a]">{footerState.centerStat ?? fallbackStat}</span>
+            <span className="text-[#2fd37a]">
+              {footerState.centerStatNode ?? footerState.centerStat ?? fallbackStat}
+            </span>
           </div>
 
           <span className="dh-arrow-hint shrink-0 text-xs font-medium text-[#5d5658]">

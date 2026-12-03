@@ -171,6 +171,9 @@
 .dh-dnd-chip {
   touch-action: none;
   user-select: none;
+}
+
+.dh-dnd-chip[data-dragging="true"] {
   will-change: transform;
 }
 
@@ -180,6 +183,9 @@
   left: 0;
   top: 0;
   z-index: 60;
+}
+
+.dh-dnd-ghost[data-dragging="true"] {
   will-change: transform;
 }
 
@@ -220,4 +226,11 @@
 .dh-simple[data-reduce-motion="true"] .dh-caret-blink {
   animation: none !important;
   opacity: 1;
+}
+
+/* Pause continuous CSS animations while the browser tab is hidden */
+html[data-tab-hidden="true"] .dh-simple *,
+html[data-tab-hidden="true"] .dh-simple *::before,
+html[data-tab-hidden="true"] .dh-simple *::after {
+  animation-play-state: paused !important;
 }

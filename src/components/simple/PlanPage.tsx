@@ -4,7 +4,7 @@ import { UI_STRINGS, pickUi } from "@/content/simple/ui-strings";
 import { loadWeeklyPlan } from "@/lib/simple/data";
 import { formatGoalLabel } from "@/lib/simple/plan";
 import type { WeeklyPlanData } from "@/lib/simple/schemas";
-import { useSimpleStoreSelector } from "@/lib/simple/store/useSimpleStore";
+import { useSimpleStoreActions, useSimpleStoreSelector } from "@/lib/simple/store/useSimpleStore";
 
 export function PlanPage() {
   const settings = useSimpleStoreSelector((s) => s.settings);
@@ -24,11 +24,7 @@ export function PlanPage() {
   }, []);
 
   if (!plan) {
-    return (
-      <div className="dh-simple-card p-6 text-sm text-[#a8a2a3]">
-        Loading study plan...
-      </div>
-    );
+    return <div className="dh-simple-card p-6 text-sm text-[#a8a2a3]">Loading study plan...</div>;
   }
 
   const lang = settings.uiLang;

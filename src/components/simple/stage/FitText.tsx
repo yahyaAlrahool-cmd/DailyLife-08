@@ -123,8 +123,10 @@ export function FitText({
                 type="button"
                 onClick={() => setPageIdx(i)}
                 aria-label={`Show part ${i + 1}`}
-                className={`h-2 rounded-full transition-all ${
-                  i === safePageIdx ? "w-5 bg-[#2fd37a]" : "w-2 bg-[#5d5658]"
+                className={`h-2 w-4 origin-center rounded-full transition-[transform,opacity] ${
+                  i === safePageIdx
+                    ? "scale-x-100 bg-[#2fd37a] opacity-100"
+                    : "scale-x-[0.4] bg-[#5d5658] opacity-75"
                 }`}
               />
             ))}

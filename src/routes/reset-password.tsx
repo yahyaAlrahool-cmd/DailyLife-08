@@ -2,10 +2,10 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
 import { CheckCircle2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { endSession, resetPassword } from "@/services/auth";
 import { useQueryClient } from "@tanstack/react-query";
 import { AuthLayout, Field, FormError, PasswordInput } from "@/components/auth/AuthLayout";
-import { friendlyAuthError, useAuth, validatePassword } from "@/lib/auth";
+import { useAuth } from "@/lib/auth";
+import { friendlyAuthError, validatePassword } from "@/lib/auth-validators";
 
 export const Route = createFileRoute("/reset-password")({
   ssr: false,
@@ -53,6 +53,7 @@ function ResetPassword() {
     if (next.password || next.confirm) return;
     setBusy(true);
     try {
+      const { endSession, resetPassword } = await import("@/services/auth");
       const { error } = await resetPassword(password);
       if (error) return setFormError(friendlyAuthError(error.message));
       setStatus("done");

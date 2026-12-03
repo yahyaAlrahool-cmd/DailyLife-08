@@ -1,10 +1,14 @@
+import { Suspense, lazy } from "react";
 import { createFileRoute } from "@tanstack/react-router";
-import { ReviewRecords } from "@/components/data/LearningRecords";
-import { reviewsOptions } from "@/services/queries";
 import { LoadingRecords, RecordsError, MissingRecords } from "@/components/data/QueryStates";
+
+const ReviewRecords = lazy(() =>
+  import("@/components/data/LearningRecords").then((m) => ({ default: m.ReviewRecords })),
+);
 
 export const Route = createFileRoute("/_authenticated/review")({
   loader: async ({ context }) => {
+    const { reviewsOptions } = await import("@/services/queries");
     await context.queryClient.ensureQueryData(reviewsOptions(context.user.id));
   },
   pendingComponent: LoadingRecords,
@@ -20,5 +24,9 @@ export const Route = createFileRoute("/_authenticated/review")({
       { name: "twitter:card", content: "summary_large_image" },
     ],
   }),
-  component: ReviewRecords,
+  component: () => (
+    <Suspense fallback={<LoadingRecords />}>
+      <ReviewRecords />
+    </Suspense>
+  ),
 });

@@ -2,7 +2,11 @@ import { useEffect, useMemo } from "react";
 import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw, Volume2 } from "lucide-react";
 import { toast } from "sonner";
 import type { StoryPart } from "@/lib/simple/schemas";
-import { useSubtitlePlayer } from "@/lib/simple/subtitle-player";
+import {
+  useSubtitleElapsed,
+  useSubtitlePlayer,
+  type SubtitlePlayerController,
+} from "@/lib/simple/subtitle-player";
 import { formatMmSs } from "@/lib/simple/session-timer";
 import { useRegisterSessionFooter } from "@/components/simple/SessionWorkspaceContext";
 import { FitText, type FitParagraph } from "@/components/simple/stage/FitText";
@@ -45,6 +49,22 @@ function groupIntoParagraphs(
   return paragraphs;
 }
 
+function SubtitleSentenceProgressText({
+  controller,
+  totalSentences,
+}: {
+  controller: SubtitlePlayerController;
+  totalSentences: number;
+}) {
+  const { activeIndex, elapsedMs, totalDurationSec } = useSubtitleElapsed(controller);
+  return (
+    <>
+      Sentence {activeIndex + 1} of {totalSentences} · {formatMmSs(elapsedMs / 1000)} /{" "}
+      {formatMmSs(totalDurationSec)}
+    </>
+  );
+}
+
 export function StageStep2Subtitles({
   story,
   audioSpeed,
@@ -62,6 +82,7 @@ export function StageStep2Subtitles({
     rate: audioSpeed,
     initialIndex: initialSentenceIndex,
     paused: sessionPaused,
+    trackElapsed: false,
     onSentenceChange: (idx, total) => onProgressReport?.(idx + 1, total),
     onAudioUnavailable: () => toast.info("Audio unavailable"),
   });
@@ -71,7 +92,15 @@ export function StageStep2Subtitles({
   }, []);
 
   const totalSentences = player.timedSentences.length;
-  const progressCounter = `Sentence ${player.activeIndex + 1} of ${totalSentences} · ${formatMmSs(player.elapsedMs / 1000)} / ${formatMmSs(player.totalDurationSec)}`;
+  const footerCenterNode = useMemo(
+    () => (
+      <SubtitleSentenceProgressText
+        controller={player.controller}
+        totalSentences={totalSentences}
+      />
+    ),
+    [player.controller, totalSentences],
+  );
 
   const paragraphChunkHints = useMemo(() => {
     if (story.pages.length === 0) return undefined;
@@ -140,13 +169,13 @@ export function StageStep2Subtitles({
       pageIndex: player.activeIndex,
       totalPages: totalSentences,
       onJumpPage: (idx) => player.jumpToSentence(idx),
-      centerStat: progressCounter,
+      centerStatNode: footerCenterNode,
     },
     [
       player.activeIndex,
       player.status,
       totalSentences,
-      progressCounter,
+      footerCenterNode,
       onBackStep,
       onCompleteStep,
     ],
@@ -221,7 +250,7 @@ export function StageStep2Subtitles({
           </button>
 
           <span className="dh-simple-tabular rounded-full border border-[#2b2728] bg-[#1b1819] px-4 py-2 text-xs font-semibold text-[#f4f1f0]">
-            {progressCounter}
+            {footerCenterNode}
           </span>
         </div>
       </div>

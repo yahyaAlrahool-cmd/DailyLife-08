@@ -2,8 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Pause, Play, RotateCcw, SlidersHorizontal } from "lucide-react";
 import { toast } from "sonner";
 import type { StoryPart } from "@/lib/simple/schemas";
-import { resolveMediaUrl } from "@/lib/simple/data";
-import { useSubtitlePlayer } from "@/lib/simple/subtitle-player";
+import { resolveMediaUrl } from "@/lib/simple/media-and-mock";
+import {
+  useSubtitleElapsed,
+  useSubtitlePlayer,
+  type SubtitlePlayerController,
+} from "@/lib/simple/subtitle-player";
 import { formatMmSs } from "@/lib/simple/session-timer";
 import { useRegisterSessionFooter } from "@/components/simple/SessionWorkspaceContext";
 import { StageColumns } from "@/components/simple/stage/StageColumns";
@@ -22,6 +26,64 @@ const WAVE_HEIGHTS = [
   24, 42, 32, 60, 48, 72, 36, 64, 52, 84, 46, 68, 38, 76, 54, 62, 34, 70, 48, 56, 30, 62, 44, 50,
   28, 54, 38, 46, 26, 40,
 ];
+
+function ListenWaveform({ controller }: { controller: SubtitlePlayerController }) {
+  const { progressRatio } = useSubtitleElapsed(controller);
+  return (
+    <div
+      className="mx-auto my-6 flex h-24 w-full max-w-2xl items-center justify-center gap-1.5 sm:h-28"
+      aria-hidden="true"
+    >
+      {WAVE_HEIGHTS.map((h, i) => {
+        const filled = i / WAVE_HEIGHTS.length <= progressRatio;
+        return (
+          <span
+            key={i}
+            className="w-2.5 rounded-full transition-colors duration-200 sm:w-3"
+            style={{
+              height: `${h}%`,
+              backgroundColor: filled ? "var(--dh-green)" : "#332e30",
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function ListenElapsedCounter({ controller }: { controller: SubtitlePlayerController }) {
+  const { elapsedMs } = useSubtitleElapsed(controller);
+  return (
+    <span className="dh-simple-tabular text-base font-semibold text-[#a8a2a3] lg:text-lg">
+      {formatMmSs(elapsedMs / 1000)}
+    </span>
+  );
+}
+
+function ListenDurationCounter({ controller }: { controller: SubtitlePlayerController }) {
+  const { totalDurationSec } = useSubtitleElapsed(controller);
+  return (
+    <span className="dh-simple-tabular text-base font-semibold text-[#a8a2a3] lg:text-lg">
+      {formatMmSs(totalDurationSec)}
+    </span>
+  );
+}
+
+function ListenSentenceProgressText({
+  controller,
+  totalSentences,
+}: {
+  controller: SubtitlePlayerController;
+  totalSentences: number;
+}) {
+  const { activeIndex, elapsedMs, totalDurationSec } = useSubtitleElapsed(controller);
+  return (
+    <>
+      Sentence {activeIndex + 1} of {totalSentences} · {formatMmSs(elapsedMs / 1000)} /{" "}
+      {formatMmSs(totalDurationSec)}
+    </>
+  );
+}
 
 export function StageStep1Listen({
   story,
@@ -55,26 +117,32 @@ export function StageStep1Listen({
     rate: audioSpeed,
     initialIndex: initialSentenceIndex,
     paused: sessionPaused,
+    trackElapsed: false,
     onAudioUnavailable: () => toast.info("Audio unavailable"),
   });
 
-  const elapsedRef = useRef(player.elapsedMs);
-  elapsedRef.current = player.elapsedMs;
+  const controllerRef = useRef(player.controller);
+  controllerRef.current = player.controller;
 
   useEffect(() => {
-    onProgressReport?.(Math.round(player.elapsedMs));
+    onProgressReport?.(Math.round(controllerRef.current.getTimeSnapshot().elapsedMs));
   }, [player.activeIndex, player.status]);
 
   useEffect(() => {
     return () => {
-      onProgressReport?.(Math.round(elapsedRef.current));
+      onProgressReport?.(Math.round(controllerRef.current.getTimeSnapshot().elapsedMs));
     };
   }, []);
 
   const coverSrc = resolveMediaUrl(story.coverUrl ?? story.pages[0]?.imageUrl);
   const totalSentences = Math.max(1, player.timedSentences.length);
-  const progressCounter = `Sentence ${player.activeIndex + 1} of ${totalSentences} · ${formatMmSs(player.elapsedMs / 1000)} / ${formatMmSs(player.totalDurationSec)}`;
   const isPlaying = player.status === "playing";
+  const footerCenterNode = useMemo(
+    () => (
+      <ListenSentenceProgressText controller={player.controller} totalSentences={totalSentences} />
+    ),
+    [player.controller, totalSentences],
+  );
 
   useRegisterSessionFooter(
     {
@@ -83,12 +151,12 @@ export function StageStep1Listen({
       primaryLabel: "Start typing",
       onPrimary: () => {
         player.pause();
-        onProgressReport?.(Math.round(player.elapsedMs));
+        onProgressReport?.(Math.round(player.controller.getTimeSnapshot().elapsedMs));
         onCompleteStep();
       },
-      centerStat: progressCounter,
+      centerStatNode: footerCenterNode,
     },
-    [player.elapsedMs, progressCounter, onCompleteStep],
+    [footerCenterNode, onCompleteStep],
   );
 
   return (
@@ -102,6 +170,10 @@ export function StageStep1Listen({
                 src={coverSrc}
                 alt=""
                 aria-hidden="true"
+                width={640}
+                height={480}
+                loading="lazy"
+                decoding="async"
                 className="absolute inset-0 h-full w-full object-cover"
               />
               <div
@@ -172,29 +244,10 @@ export function StageStep1Listen({
               </p>
             )}
 
-            <div
-              className="mx-auto my-6 flex h-24 w-full max-w-2xl items-center justify-center gap-1.5 sm:h-28"
-              aria-hidden="true"
-            >
-              {WAVE_HEIGHTS.map((h, i) => {
-                const filled = i / WAVE_HEIGHTS.length <= player.progressRatio;
-                return (
-                  <span
-                    key={i}
-                    className="w-2.5 rounded-full transition-colors duration-200 sm:w-3"
-                    style={{
-                      height: `${h}%`,
-                      backgroundColor: filled ? "var(--dh-green)" : "#332e30",
-                    }}
-                  />
-                );
-              })}
-            </div>
+            <ListenWaveform controller={player.controller} />
 
             <div className="flex items-center justify-center gap-6">
-              <span className="dh-simple-tabular text-base font-semibold text-[#a8a2a3] lg:text-lg">
-                {formatMmSs(player.elapsedMs / 1000)}
-              </span>
+              <ListenElapsedCounter controller={player.controller} />
 
               <button
                 type="button"
@@ -212,9 +265,7 @@ export function StageStep1Listen({
                 )}
               </button>
 
-              <span className="dh-simple-tabular text-base font-semibold text-[#a8a2a3] lg:text-lg">
-                {formatMmSs(player.totalDurationSec)}
-              </span>
+              <ListenDurationCounter controller={player.controller} />
             </div>
 
             <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
@@ -230,7 +281,7 @@ export function StageStep1Listen({
                 </button>
               ))}
               <span className="dh-simple-tabular rounded-full border border-[#2b2728] bg-[#1b1819] px-4 py-2 text-xs font-semibold text-[#f4f1f0]">
-                {progressCounter}
+                {footerCenterNode}
               </span>
             </div>
 
@@ -246,7 +297,7 @@ export function StageStep1Listen({
                 type="button"
                 onClick={() => {
                   player.pause();
-                  onProgressReport?.(Math.round(player.elapsedMs));
+                  onProgressReport?.(Math.round(player.controller.getTimeSnapshot().elapsedMs));
                   onCompleteStep();
                 }}
                 className="dh-simple-btn dh-simple-btn-primary"

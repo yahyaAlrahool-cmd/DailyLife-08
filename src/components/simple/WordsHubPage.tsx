@@ -9,14 +9,17 @@ import type {
   Word350Pos,
   WordStatus,
 } from "@/lib/simple/schemas";
-import { useSimpleStore } from "@/lib/simple/store/useSimpleStore";
+import {
+  shallowEqual,
+  useSimpleStoreActions,
+  useSimpleStoreSelector,
+} from "@/lib/simple/store/useSimpleStore";
 import { audioManager } from "@/lib/simple/audio/audio-manager";
 import { resolveDisplayArabic } from "@/lib/simple/arabic";
 import {
   buildWordQuizQuestion,
   createMyWordRecord,
   deriveWordStatus,
-  filterMyWordsByStatus,
   rateMyWordWithFsrs,
 } from "@/lib/simple/word-bank";
 import { SimpleConfirmDialog } from "@/components/simple/SimpleConfirmDialog";
@@ -30,6 +33,8 @@ import { UI_STRINGS, pickUi } from "@/content/simple/ui-strings";
 type WordsTab = "my_words" | "list_350" | "oxford";
 type StatusFilter = "All" | WordStatus;
 
+const PAGE_SIZE = 40;
+
 const POS_SECTIONS: Array<{ key: Word350Pos; label: string }> = [
   { key: "core", label: "Core 100" },
   { key: "noun", label: "Nouns 100" },
@@ -38,16 +43,24 @@ const POS_SECTIONS: Array<{ key: Word350Pos; label: string }> = [
 ];
 
 export function WordsHubPage() {
-  const { myWords, settings, upsertWord, updateSettings, progress } = useSimpleStore();
+  const { myWords, settings, minutesByDay } = useSimpleStoreSelector(
+    (s) => ({
+      myWords: s.myWords,
+      settings: s.settings,
+      minutesByDay: s.progress.minutesByDay,
+    }),
+    shallowEqual,
+  );
+  const { upsertWord, updateSettings } = useSimpleStoreActions();
   const lang = settings.uiLang;
 
   const [tab, setTab] = useState<WordsTab>("my_words");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("All");
   const [posSection, setPosSection] = useState<Word350Pos>("core");
   const [cefrFilter, setCefrFilter] = useState<"All" | "A1" | "A2" | "B1" | "B2">("All");
-  const [myWordsLimit, setMyWordsLimit] = useState(80);
-  const [list350Limit, setList350Limit] = useState(80);
-  const [oxfordLimit, setOxfordLimit] = useState(80);
+  const [myWordsLimit, setMyWordsLimit] = useState(PAGE_SIZE);
+  const [list350Limit, setList350Limit] = useState(PAGE_SIZE);
+  const [oxfordLimit, setOxfordLimit] = useState(PAGE_SIZE);
   const [reviewingDue, setReviewingDue] = useState(false);
   const [quizzing350, setQuizzing350] = useState(false);
   const [deckIdx, setDeckIdx] = useState(0);
@@ -70,48 +83,101 @@ export function WordsHubPage() {
     };
   }, []);
 
-  const enrichedMyWords = useMemo(
-    () =>
-      myWords.map((w) => ({
-        ...w,
-        computedStatus: deriveWordStatus(w),
-      })),
-    [myWords],
-  );
+  // Single-pass indexing & status grouping for saved words
+  const myWordIndex = useMemo(() => {
+    type Enriched = MyWordRecord & { computedStatus: WordStatus };
+    const byStatus: Record<StatusFilter, Enriched[]> = {
+      All: [],
+      New: [],
+      Learning: [],
+      Strong: [],
+      Due: [],
+    };
+    const dueWords: Enriched[] = [];
+    const savedSet = new Set<string>();
+    const byWordLower = new Map<string, MyWordRecord>();
 
-  const dueWords = useMemo(
-    () => enrichedMyWords.filter((w) => w.computedStatus === "Due" || w.computedStatus === "New"),
-    [enrichedMyWords],
-  );
+    for (const w of myWords) {
+      const computedStatus = deriveWordStatus(w);
+      const enriched: Enriched = { ...w, computedStatus };
+      byStatus.All.push(enriched);
+      byStatus[computedStatus].push(enriched);
+      if (computedStatus === "Due" || computedStatus === "New") {
+        dueWords.push(enriched);
+      }
+      const lower = w.word.toLowerCase();
+      savedSet.add(lower);
+      if (!byWordLower.has(lower)) {
+        byWordLower.set(lower, w);
+      }
+    }
 
-  const filteredMyWords = useMemo(
-    () => filterMyWordsByStatus(myWords, statusFilter),
-    [myWords, statusFilter],
-  );
+    const statusCounts: Record<StatusFilter, number> = {
+      All: byStatus.All.length,
+      New: byStatus.New.length,
+      Learning: byStatus.Learning.length,
+      Strong: byStatus.Strong.length,
+      Due: byStatus.Due.length,
+    };
 
-  const sectionWords350 = useMemo(
-    () => words350.filter((w) => w.pos === posSection),
-    [words350, posSection],
-  );
+    return {
+      byStatus,
+      dueWords,
+      statusCounts,
+      savedSet,
+      byWordLower,
+    };
+  }, [myWords]);
+
+  const words350ByPos = useMemo(() => {
+    const map = new Map<Word350Pos, Word350Entry[]>();
+    for (const entry of words350) {
+      let bucket = map.get(entry.pos);
+      if (!bucket) {
+        bucket = [];
+        map.set(entry.pos, bucket);
+      }
+      bucket.push(entry);
+    }
+    return map;
+  }, [words350]);
+
+  const oxfordByCefr = useMemo(() => {
+    const map = new Map<string, OxfordWord[]>();
+    for (const item of oxford) {
+      let bucket = map.get(item.cefr);
+      if (!bucket) {
+        bucket = [];
+        map.set(item.cefr, bucket);
+      }
+      bucket.push(item);
+    }
+    return map;
+  }, [oxford]);
+
+  const dueWords = myWordIndex.dueWords;
+  const filteredMyWords = myWordIndex.byStatus[statusFilter];
+  const sectionWords350 = words350ByPos.get(posSection) ?? [];
 
   const todayNew350 = useMemo(() => {
-    const savedSet = new Set(myWords.map((m) => m.word.toLowerCase()));
-    const unlearned = sectionWords350.filter((w) => !savedSet.has(w.word.toLowerCase()));
+    const unlearned = sectionWords350.filter(
+      (w) => !myWordIndex.savedSet.has(w.word.toLowerCase()),
+    );
     const pool = unlearned.length > 0 ? unlearned : sectionWords350;
     return pool.slice(0, 10);
-  }, [sectionWords350, myWords]);
+  }, [sectionWords350, myWordIndex.savedSet]);
 
   const learned350Count = useMemo(() => {
-    const savedSet = new Set(myWords.map((m) => m.word.toLowerCase()));
-    return words350.filter((w) => savedSet.has(w.word.toLowerCase())).length;
-  }, [words350, myWords]);
+    let count = 0;
+    for (const w of words350) {
+      if (myWordIndex.savedSet.has(w.word.toLowerCase())) count += 1;
+    }
+    return count;
+  }, [words350, myWordIndex.savedSet]);
 
-  const studyDayCount = Math.max(1, Object.keys(progress.minutesByDay).length);
+  const studyDayCount = Math.max(1, Object.keys(minutesByDay).length);
 
-  const filteredOxfordAll = useMemo(
-    () => (cefrFilter === "All" ? oxford : oxford.filter((o) => o.cefr === cefrFilter)),
-    [oxford, cefrFilter],
-  );
+  const filteredOxfordAll = cefrFilter === "All" ? oxford : (oxfordByCefr.get(cefrFilter) ?? []);
 
   const visibleOxford = useMemo(
     () => filteredOxfordAll.slice(0, oxfordLimit),
@@ -136,7 +202,7 @@ export function WordsHubPage() {
   if (quizzing350 && todayNew350.length > 0) {
     const safeIdx = Math.max(0, Math.min(todayNew350.length - 1, deckIdx));
     const entry = todayNew350[safeIdx] ?? todayNew350[0]!;
-    const existing = myWords.find((m) => m.word.toLowerCase() === entry.word.toLowerCase());
+    const existing = myWordIndex.byWordLower.get(entry.word.toLowerCase());
     const record =
       existing ??
       createMyWordRecord({
@@ -412,7 +478,7 @@ export function WordsHubPage() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap gap-2">
               {(["All", "New", "Learning", "Strong", "Due"] as const).map((status) => {
-                const count = filterMyWordsByStatus(myWords, status).length;
+                const count = myWordIndex.statusCounts[status];
                 return (
                   <button
                     key={status}
@@ -421,7 +487,7 @@ export function WordsHubPage() {
                     data-active={statusFilter === status}
                     onClick={() => {
                       setStatusFilter(status);
-                      setMyWordsLimit(80);
+                      setMyWordsLimit(PAGE_SIZE);
                     }}
                     className="dh-simple-pill min-h-[38px] px-3.5 text-xs"
                   >
@@ -466,7 +532,7 @@ export function WordsHubPage() {
             <>
               <div className="grid gap-3 md:grid-cols-2">
                 {filteredMyWords.slice(0, myWordsLimit).map((item) => {
-                  const computedStatus = deriveWordStatus(item);
+                  const computedStatus = item.computedStatus;
                   return (
                     <div
                       key={item.id}
@@ -508,7 +574,7 @@ export function WordsHubPage() {
                 <button
                   type="button"
                   dir={lang === "ar" ? "rtl" : "ltr"}
-                  onClick={() => setMyWordsLimit((v) => v + 80)}
+                  onClick={() => setMyWordsLimit((v) => v + PAGE_SIZE)}
                   className="dh-simple-btn dh-simple-btn-surface"
                 >
                   {pickUi(UI_STRINGS.words.loadMore, lang)} ({filteredMyWords.length - myWordsLimit}
@@ -559,7 +625,7 @@ export function WordsHubPage() {
                 data-active={posSection === sec.key}
                 onClick={() => {
                   setPosSection(sec.key);
-                  setList350Limit(80);
+                  setList350Limit(PAGE_SIZE);
                 }}
                 className="dh-simple-pill min-h-[40px] px-4 text-xs"
               >
@@ -615,7 +681,7 @@ export function WordsHubPage() {
             <button
               type="button"
               dir={lang === "ar" ? "rtl" : "ltr"}
-              onClick={() => setList350Limit((v) => v + 80)}
+              onClick={() => setList350Limit((v) => v + PAGE_SIZE)}
               className="dh-simple-btn dh-simple-btn-surface"
             >
               {pickUi(UI_STRINGS.words.loadMore, lang)} ({sectionWords350.length - list350Limit})
@@ -634,7 +700,7 @@ export function WordsHubPage() {
                 data-active={cefrFilter === lvl}
                 onClick={() => {
                   setCefrFilter(lvl);
-                  setOxfordLimit(80);
+                  setOxfordLimit(PAGE_SIZE);
                 }}
                 className="dh-simple-pill min-h-[38px] px-4 text-xs"
               >
@@ -674,7 +740,7 @@ export function WordsHubPage() {
             <button
               type="button"
               dir={lang === "ar" ? "rtl" : "ltr"}
-              onClick={() => setOxfordLimit((v) => v + 80)}
+              onClick={() => setOxfordLimit((v) => v + PAGE_SIZE)}
               className="dh-simple-btn dh-simple-btn-surface"
             >
               {pickUi(UI_STRINGS.words.loadMore, lang)} ({filteredOxfordAll.length - oxfordLimit})

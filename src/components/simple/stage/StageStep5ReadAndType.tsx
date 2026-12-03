@@ -22,9 +22,13 @@ import type {
   Word350Entry,
 } from "@/lib/simple/schemas";
 import { audioManager } from "@/lib/simple/audio/audio-manager";
-import { useSubtitlePlayer } from "@/lib/simple/subtitle-player";
+import {
+  useSubtitleElapsed,
+  useSubtitlePlayer,
+  type SubtitlePlayerController,
+} from "@/lib/simple/subtitle-player";
 import { resolveDisplayArabic } from "@/lib/simple/arabic";
-import { resolveMediaUrl } from "@/lib/simple/data";
+import { resolveMediaUrl } from "@/lib/simple/media-and-mock";
 import { tokenizeSentenceWords } from "@/lib/simple/suggested-words";
 import { computeTypingMetrics } from "@/lib/simple/typing-matcher";
 import {
@@ -638,7 +642,7 @@ export function StageStep5ReadAndType({
             minFontPx={24}
             maxFontPx={56}
             paragraphs={readParagraphs}
-            textKey={`5a-${story.id}-${activePageIndex}-${selectedTapWord ?? ""}`}
+            textKey={`5a-${story.id}-${activePageIndex}`}
           />
         </div>
 
@@ -692,8 +696,11 @@ export function StageStep5ReadAndType({
         <img
           src={imgUrl}
           alt={`Illustration for page ${activePage.pageNumber}`}
-          className="dh-img-fade h-full w-full object-cover"
+          width={640}
+          height={480}
+          loading="lazy"
           decoding="async"
+          className="dh-img-fade h-full w-full object-cover"
         />
       </div>
     ) : (
@@ -1224,6 +1231,15 @@ interface Step5ReadAlongViewProps {
   } | null;
 }
 
+function ReadAlongElapsedBadge({ controller }: { controller: SubtitlePlayerController }) {
+  const { elapsedMs, totalDurationSec } = useSubtitleElapsed(controller);
+  return (
+    <span className="dh-simple-tabular rounded-full border border-[#2b2728] bg-[#1b1819] px-3 py-1.5 text-xs font-semibold text-[#a8a2a3]">
+      {formatMmSs(elapsedMs / 1000)} / {formatMmSs(totalDurationSec)}
+    </span>
+  );
+}
+
 function Step5ReadAlongView({
   story,
   audioSpeed,
@@ -1241,6 +1257,7 @@ function Step5ReadAlongView({
     explicitDurationSec: story.durationSec ?? null,
     rate: audioSpeed,
     paused: sessionPaused,
+    trackElapsed: false,
     onAudioUnavailable: () => toast.info("Audio unavailable"),
   });
 
@@ -1319,9 +1336,7 @@ function Step5ReadAlongView({
           Step C · Read along
         </span>
         <div className="flex items-center gap-2">
-          <span className="dh-simple-tabular rounded-full border border-[#2b2728] bg-[#1b1819] px-3 py-1.5 text-xs font-semibold text-[#a8a2a3]">
-            {formatMmSs(player.elapsedMs / 1000)} / {formatMmSs(player.totalDurationSec)}
-          </span>
+          <ReadAlongElapsedBadge controller={player.controller} />
           <button
             type="button"
             onClick={() => player.togglePlayPause()}
@@ -1352,7 +1367,7 @@ function Step5ReadAlongView({
           minFontPx={24}
           maxFontPx={56}
           paragraphs={readAlongParagraphs}
-          textKey={`5c-${story.id}-${missedSentences.length}-${selectedTapWord ?? ""}`}
+          textKey={`5c-${story.id}-${missedSentences.length}`}
         />
 
         <div className="dh-simple-card flex min-h-[52px] shrink-0 flex-wrap items-center gap-3 px-4 py-2">
@@ -1387,6 +1402,10 @@ function Step5ReadAlongView({
           <img
             src={coverImageUrl}
             alt={story.title}
+            width={640}
+            height={480}
+            loading="lazy"
+            decoding="async"
             className="dh-img-fade absolute inset-0 h-full w-full object-cover"
           />
           <div
